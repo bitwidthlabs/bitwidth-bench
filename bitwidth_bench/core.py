@@ -33,11 +33,46 @@ class BenchFailure(Exception):
 # ---------------------------------------------------------------- suite
 
 
+# Fixed by the frozen spec; Benchmark Lab's manifest (suite-v0.json) carries
+# models, the llama.cpp pin and command lines only. Kept identical to the API copy.
+SUITE_METRICS = [
+    {"key": "pp512", "n_prompt": 512, "n_gen": 0, "n_depth": 0},
+    {"key": "pp4096", "n_prompt": 4096, "n_gen": 0, "n_depth": 0},
+    {"key": "tg128", "n_prompt": 0, "n_gen": 128, "n_depth": 0},
+    {"key": "tg128_d8192", "n_prompt": 0, "n_gen": 128, "n_depth": 8192},
+]
+
+
+def normalize_suite(doc: dict[str, Any]) -> dict[str, Any]:
+    pin = doc["runtime_pin"]
+    models = []
+    for m in doc["models"]:
+        base = re.sub(r"\.gguf$", "", m["file"], flags=re.I)
+        q = re.search(r"-((?:UD-)?I?Q\d\w*)$", base, re.I)
+        models.append({
+            "key": m["id"], "id": m["id"],
+            "label": (base[: -len(q.group(0))] + " " + q.group(1)) if q else base,
+            "quant": q.group(1) if q else None,
+            "repo": m["repo"], "repo_commit": m["hf_commit"], "file": m["file"], "sha256": m["sha256"],
+            "size_bytes": m["size_bytes"], "license": m.get("license"),
+            "url": f"https://huggingface.co/{m['repo']}/resolve/{m['hf_commit']}/{m['file']}",
+        })
+    return {
+        "suite_version": doc["suite_id"],
+        "runtime": pin["name"],
+        "llama_cpp_pin": {"tag": pin["version"], "commit": pin["commit"].lower()},
+        "models": models,
+        "commands": [c.split() for c in doc["commands"]],
+        "metrics": SUITE_METRICS,
+        "manifest": doc,
+    }
+
+
 def load_suite(version: str = "bitwidth-suite-v0") -> dict[str, Any]:
-    for f in sorted(SUITES_DIR.glob("suite_*.json")):
+    for f in sorted(SUITES_DIR.glob("suite-*.json")):
         doc = json.loads(f.read_text())
-        if doc.get("suite_version") == version:
-            return doc
+        if doc.get("suite_id") == version:
+            return normalize_suite(doc)
     raise BenchFailure(f"unknown suite {version!r}", 2)
 
 
@@ -45,7 +80,7 @@ def suite_model(suite: dict[str, Any], key: str) -> dict[str, Any]:
     for m in suite["models"]:
         if m["key"] == key:
             return m
-    raise BenchFailure(f"unknown model key {key!r}", 2)
+    raise BenchFailure(f"unknown model id {key!r} (use one of: {', '.join(m['id'] for m in suite['models'])})", 2)
 
 
 # ---------------------------------------------------------------- model files
@@ -347,7 +382,7 @@ def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list
     pin = suite.get("llama_cpp_pin", {}).get("commit", "")
     notes = []
     if not is_pinned(commit, pin):
-        notes.append(f"llama.cpp build {commit} is not the suite pin {suite['llama_cpp_pin']['tag']}; the server flags it build_not_pinned.")
+        notes.append(f"llama.cpp build {commit} is not the suite pin {suite['llama_cpp_pin']['tag']}; the server flags it other_build.")
     # Strip hosts, users, paths before anything leaves the machine.
     clean = redactor.deep(rec)
     clean["model"] = rec["model"]  # manifest values, no local data

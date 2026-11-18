@@ -18,12 +18,12 @@ RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
 class SuiteTests(unittest.TestCase):
     def test_suite_pins(self):
         s = core.load_suite("bitwidth-suite-v0")
-        self.assertEqual(s["status"], "frozen")
+        self.assertEqual(s["manifest"]["suite_id"], "bitwidth-suite-v0")
         keys = {m["key"]: m for m in s["models"]}
-        self.assertEqual(keys["small"]["sha256"], "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8")
-        self.assertEqual(keys["large"]["sha256"], "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529")
-        self.assertEqual(keys["small"]["size_bytes"], 5680522464)
-        self.assertEqual(keys["large"]["size_bytes"], 16564259744)
+        self.assertEqual(keys["qwen3.5-9b-q4_k_m"]["sha256"], "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8")
+        self.assertEqual(keys["qwen3.8-27b-ud-q4_k_m"]["sha256"], "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529")
+        self.assertEqual(keys["qwen3.5-9b-q4_k_m"]["size_bytes"], 5680522464)
+        self.assertEqual(keys["qwen3.8-27b-ud-q4_k_m"]["size_bytes"], 16564259744)
         self.assertTrue(s["llama_cpp_pin"]["commit"].startswith("b1b770d9"))
         cmds = core.suite_commands(s, "X.gguf")
         self.assertEqual(" ".join(cmds[0]), "llama-bench -m X.gguf -o json -r 3 -fa on -ngl 99 -ctk f16 -ctv f16 -p 512,4096 -n 0 -d 0")
@@ -140,7 +140,7 @@ class CliTests(unittest.TestCase):
         return code, buf.getvalue()
 
     def test_dry_run_from_raw(self):
-        code, out = self.run_cli(["run", "--suite", "bitwidth-suite-v0", "--model", "small", "--from-raw", *RAW,
+        code, out = self.run_cli(["run", "--suite", "bitwidth-suite-v0", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW,
                                   "--no-gpu-query", "--dry-run", "--description", "stock, see https://x.example /home/me/a"])
         self.assertEqual(code, 0)
         doc = json.loads(out)
@@ -161,7 +161,7 @@ class CliTests(unittest.TestCase):
     def test_run_out_then_submit_dry_run(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "result.json")
-            code, _ = self.run_cli(["run", "--suite", "bitwidth-suite-v0", "--model", "small", "--from-raw", *RAW, "--no-gpu-query", "--out", out])
+            code, _ = self.run_cli(["run", "--suite", "bitwidth-suite-v0", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW, "--no-gpu-query", "--out", out])
             self.assertEqual(code, 0)
             code, text = self.run_cli(["submit", out, "--dry-run", "--api", "https://example.invalid/backend"])
             self.assertEqual(code, 0)
@@ -170,7 +170,7 @@ class CliTests(unittest.TestCase):
     def test_submit_needs_token(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "r.json")
-            self.run_cli(["run", "--model", "small", "--from-raw", *RAW, "--no-gpu-query", "--out", out])
+            self.run_cli(["run", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW, "--no-gpu-query", "--out", out])
             with mock.patch.dict(os.environ, {"BITWIDTH_BENCH_TOKEN": ""}):
                 code, _ = self.run_cli(["submit", out])
             self.assertEqual(code, 2)
@@ -195,7 +195,7 @@ class CliTests(unittest.TestCase):
             seen["url"] = req.full_url
             return Resp()
 
-        rec = json.loads(self.run_cli(["run", "--model", "small", "--from-raw", *RAW, "--no-gpu-query", "--dry-run"])[1])["results"][0]
+        rec = json.loads(self.run_cli(["run", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW, "--no-gpu-query", "--dry-run"])[1])["results"][0]
         status, payload = cli.post_json("https://example.invalid/backend/bench/submit", "bwbench_secretvalue", rec, opener=opener)
         self.assertEqual(status, 201)
         self.assertEqual(seen["auth"], "Bearer bwbench_secretvalue")

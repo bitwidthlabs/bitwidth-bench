@@ -1,0 +1,32 @@
+{
+  "suite_id": "bitwidth-suite-v0",
+  "runtime_pin": {
+    "name": "llama.cpp",
+    "version": "v1.0.0",
+    "commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28"
+  },
+  "models": [
+    {
+      "id": "qwen3.5-9b-q4_k_m",
+      "repo": "unsloth/Qwen3.5-9B-GGUF",
+      "hf_commit": "3885219b6810b007914f3a7950a8d1b469d598a5",
+      "file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+      "size_bytes": 5680522464,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "qwen3.8-27b-ud-q4_k_m",
+      "repo": "unsloth/Qwen3.8-27B-GGUF",
+      "hf_commit": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+      "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529",
+      "size_bytes": 16564259744,
+      "license": "Apache-2.0"
+    }
+  ],
+  "commands": [
+    "llama-bench -m MODEL.gguf -o json -r 3 -fa on -ngl 99 -ctk f16 -ctv f16 -p 512,4096 -n 0 -d 0",
+    "llama-bench -m MODEL.gguf -o json -r 3 -fa on -ngl 99 -ctk f16 -ctv f16 -p 0 -n 128 -d 0,8192"
+  ]
+}

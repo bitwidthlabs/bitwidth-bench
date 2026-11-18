@@ -59,7 +59,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     redactor = Redactor(paths=[str(model_dir), str(Path.cwd())])
     from_raw = a.from_raw or []
     if from_raw and len(keys) != 1:
-        raise BenchFailure("--from-raw needs --model small or --model large", 2)
+        raise BenchFailure("--from-raw needs a single --model <manifest model id>", 2)
 
     gpu = nvidia_info(a.gpu_index) if not a.no_gpu_query else None
     if gpu and gpu.get("vram_total_mib") is None and "GB10" in (gpu.get("gpu") or ""):
@@ -174,7 +174,7 @@ def parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="run the pinned suite and write a result file")
     r.add_argument("--suite", default="bitwidth-suite-v0")
-    r.add_argument("--model", default="all", help="small, large, or all (default)")
+    r.add_argument("--model", default="all", help="a manifest model id (qwen3.5-9b-q4_k_m or qwen3.8-27b-ud-q4_k_m) or all (default)")
     r.add_argument("--out", help="write the result file here (default: print)")
     r.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR), help="where the pinned GGUFs live")
     r.add_argument("--download", action="store_true", help="fetch missing GGUFs from Hugging Face (commit-pinned)")

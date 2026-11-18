@@ -18,4 +18,4 @@ bitwidth-bench = "bitwidth_bench.cli:main"
 packages = ["bitwidth_bench"]
 
 [tool.setuptools.package-data]
-bitwidth_bench = ["suite_v0.json"]
+bitwidth_bench = ["suite-v0.json"]

@@ -20,8 +20,8 @@ MIT licensed. Python 3.9+, no dependencies.
 
 | Model | File | SHA-256 |
 |---|---|---|
-| small | `Qwen3.5-9B-Q4_K_M.gguf` (5.68 GB, Apache-2.0) | `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8` |
-| large | `Qwen3.8-27B-UD-Q4_K_M.gguf` (16.56 GB, Apache-2.0) | `1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529` |
+| `qwen3.5-9b-q4_k_m` | `Qwen3.5-9B-Q4_K_M.gguf` (5.68 GB, Apache-2.0) | `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8` |
+| `qwen3.8-27b-ud-q4_k_m` | `Qwen3.8-27B-UD-Q4_K_M.gguf` (16.56 GB, Apache-2.0) | `1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529` |
 
 Both models together take roughly 10 to 20 minutes on an RTX 3090 once the files
 are on disk (estimate, not measured).
@@ -35,7 +35,7 @@ export BITWIDTH_BENCH_TOKEN=...   # create one on your bitwidth.ai account page
 bitwidth-bench submit result.json
 ```
 
-Options: `--model small|large|all`, `--model-dir DIR` (default `~/.cache/bitwidth-bench/models`),
+Options: `--model qwen3.5-9b-q4_k_m|qwen3.8-27b-ud-q4_k_m|all`, `--model-dir DIR` (default `~/.cache/bitwidth-bench/models`),
 `--llama-bench PATH`, `--gpu-index N`, `--description "notes"`, `--dry-run` (print the JSON,
 write or send nothing). `submit --dry-run` shows what would be sent.
 
