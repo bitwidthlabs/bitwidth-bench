@@ -1,4 +1,5 @@
 import hashlib
+import contextlib
 import io
 import json
 import os
@@ -205,6 +206,73 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(core.BenchFailure) as e:
                 core.find_llama_bench(None)
         self.assertEqual(e.exception.code, 4)
+
+
+
+class SecurityTests(unittest.TestCase):
+    def test_redact_linear_timing(self):
+        import time
+        from bitwidth_bench.redact import Redactor
+        r = Redactor(paths=[])
+        n = 120000
+        timings = {}
+        for name, text in {
+            "letters": "a" * n, "letters_at": "a" * n + "@", "at_pairs": "a@" * (n // 2),
+            "dot_runs": "a." * (n // 2) + "@", "slashes": "-/" * (n // 2), "posix": "/a" * (n // 2) + " ",
+            "ipv6ish": "a:" * (n // 2), "url": "http://" + "a" * n,
+        }.items():
+            t0 = time.perf_counter()
+            r.text(text)
+            ms = (time.perf_counter() - t0) * 1000
+            timings[name] = round(ms, 1)
+            self.assertLess(ms, 100, f"{name} took {ms:.1f} ms")
+        print("runner redact timings (ms):", timings)
+        self.assertEqual(r.text("mail me@x.io now"), "mail [email] now")
+
+    def test_api_url_rules(self):
+        ok = cli.check_api_url("https://bitwidth.ai/backend/")
+        self.assertEqual(ok, "https://bitwidth.ai/backend")
+        self.assertEqual(cli.check_api_url("http://localhost:3000/backend"), "http://localhost:3000/backend")
+        self.assertEqual(cli.check_api_url("http://127.0.0.1:3000"), "http://127.0.0.1:3000")
+        for bad in ["http://bitwidth.ai/backend", "ftp://bitwidth.ai", "bitwidth.ai/backend", "https://u:p@bitwidth.ai/backend"]:
+            with self.assertRaises(core.BenchFailure, msg=bad):
+                cli.check_api_url(bad)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cli.check_api_url("https://example.invalid/backend")
+        self.assertIn("warning", err.getvalue())
+
+    def test_redirect_refused_token_not_replayed(self):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/backend/bench/submit":
+                    self.send_response(307)
+                    self.send_header("Location", "http://127.0.0.1:%d/elsewhere" % self.server.server_port)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = "http://127.0.0.1:%d/backend/bench/submit" % srv.server_port
+            with self.assertRaises(core.BenchFailure):
+                cli.post_json(url, "bwbench_testonly", {"schema": "benchlab.v1"})
+        finally:
+            srv.shutdown()
+        self.assertEqual([p for p, _ in seen], ["/backend/bench/submit"])  # never followed
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -129,7 +130,38 @@ def load_results(path: str) -> list[dict[str, Any]]:
     raise BenchFailure("not a bitwidth-bench result file", 2)
 
 
-def post_json(url: str, token: str, body: dict[str, Any], opener=urllib.request.urlopen) -> tuple[int, dict[str, Any]]:
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_HOST = "bitwidth.ai"
+
+
+def check_api_url(api: str) -> str:
+    """https only (http allowed for localhost); warn on a non-default host."""
+    u = urllib.parse.urlsplit(api)
+    host = (u.hostname or "").lower()
+    if not host:
+        raise BenchFailure(f"--api must be a full URL, got {api!r}", 2)
+    if u.username or u.password:
+        raise BenchFailure("--api must not contain credentials", 2)
+    if u.scheme != "https" and not (u.scheme == "http" and host in _LOCAL_HOSTS):
+        raise BenchFailure("--api must use https (plain http is allowed only for localhost)", 2)
+    if host != DEFAULT_HOST and host not in _LOCAL_HOSTS:
+        _err(f"warning: submitting to {host}, not {DEFAULT_HOST}. Your token will be sent there.")
+    return api.rstrip("/")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: the Authorization header must not be replayed elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        raise BenchFailure(f"refusing to follow HTTP {code} redirect; check --api", 3)
+
+
+def _default_opener():
+    return urllib.request.build_opener(_NoRedirect).open
+
+
+def post_json(url: str, token: str, body: dict[str, Any], opener=None) -> tuple[int, dict[str, Any]]:
+    opener = opener or _default_opener()
     data = json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method="POST", headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + token, "User-Agent": USER_AGENT,
@@ -147,7 +179,7 @@ def post_json(url: str, token: str, body: dict[str, Any], opener=urllib.request.
 
 def cmd_submit(a: argparse.Namespace) -> int:
     results = load_results(a.file)
-    url = a.api.rstrip("/") + "/bench/submit"
+    url = check_api_url(a.api) + "/bench/submit"
     if a.dry_run:
         print(json.dumps({"would_post_to": url, "results": results}, indent=2))
         return 0
