@@ -16,7 +16,22 @@ FIX = Path(__file__).parent / "fixtures"
 RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
 
 
+# Benchmark Lab's suite-v0.json, pinned by sha256. The API repo pins the same
+# hash in its CI test, so either copy drifting fails CI. No env needed.
+SUITE_V0_SHA256 = "a8d874a77ba46a0c86d9ae1e74f7314a437d0e1545f7a7293fd946f46d1b6dc6"
+
+
 class SuiteTests(unittest.TestCase):
+    def test_suite_file_pinned(self):
+        p = Path(core.__file__).parent / "suite-v0.json"
+        self.assertTrue(p.is_file(), "runner suite-v0.json is missing")
+        self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), SUITE_V0_SHA256)
+        api_dir = os.environ.get("BITWIDTH_API_DIR")
+        if api_dir:
+            q = Path(api_dir) / "src" / "bench" / "suite-v0.json"
+            self.assertTrue(q.is_file(), "BITWIDTH_API_DIR is set but the API suite-v0.json is missing")
+            self.assertEqual(q.read_bytes(), p.read_bytes())
+
     def test_suite_pins(self):
         s = core.load_suite("bitwidth-suite-v0")
         self.assertEqual(s["manifest"]["suite_id"], "bitwidth-suite-v0")
