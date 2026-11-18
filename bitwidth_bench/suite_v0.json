@@ -7,7 +7,7 @@
     "tag": "v1.0.0",
     "commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
     "license": "MIT",
-    "note": "Record the actual build_commit and build_number. Other builds are accepted and flagged build_not_pinned; they cannot reach verified."
+    "note": "Record the actual build_commit and build_number. Other builds are accepted and flagged other_build (pinned = build_commit is a 7+ hex prefix of commit, never the version string); they cannot reach verified."
   },
   "models": [
     {
