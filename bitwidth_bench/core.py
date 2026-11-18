@@ -249,6 +249,27 @@ def parse_llama_json(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+_COMMIT_IN_TEXT = re.compile(r"commit[\s:=]+([0-9a-f]{7,40})\b", re.I)
+
+
+def extract_commit(row: dict[str, Any]) -> str | None:
+    """The llama.cpp commit hash. Never infer pinning from a version string."""
+    c = str(row.get("build_commit") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{7,40}", c):
+        return c
+    for v in row.values():
+        if isinstance(v, str):
+            m = _COMMIT_IN_TEXT.search(v)
+            if m:
+                return m.group(1).lower()
+    return None
+
+
+def is_pinned(commit: str | None, pin: str) -> bool:
+    """Pinned means the reported commit is a 7+ hex prefix of the suite's full pin commit."""
+    return bool(commit and len(commit) >= 7 and pin and pin.lower().startswith(commit.lower()))
+
+
 def test_key(row: dict[str, Any]) -> str | None:
     p, g, d = int(row.get("n_prompt") or 0), int(row.get("n_gen") or 0), int(row.get("n_depth") or 0)
     if p > 0 and g == 0:
@@ -282,8 +303,8 @@ def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list
     first = next((r for rows in raw_runs for r in rows), {})
     backend = str(first.get("backends") or "").split(",")[0].strip() or ("CUDA" if gpu else None)
     gpu_name = (gpu or {}).get("gpu") or str(first.get("gpu_info") or "").split(",")[0].strip() or None
-    commit = first.get("build_commit")
-    number = first.get("build_number")
+    commit = extract_commit(first)
+    number = first.get("build_number") if isinstance(first.get("build_number"), int) else None
     cmds = [" ".join(c) for c in suite_commands(suite, model["file"])]
     vram = (gpu or {}).get("vram_total_mib")
     iso = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat().replace("+00:00", "Z")
@@ -325,7 +346,7 @@ def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list
     }
     pin = suite.get("llama_cpp_pin", {}).get("commit", "")
     notes = []
-    if not commit or not pin.startswith(str(commit)):
+    if not is_pinned(commit, pin):
         notes.append(f"llama.cpp build {commit} is not the suite pin {suite['llama_cpp_pin']['tag']}; the server flags it build_not_pinned.")
     # Strip hosts, users, paths before anything leaves the machine.
     clean = redactor.deep(rec)

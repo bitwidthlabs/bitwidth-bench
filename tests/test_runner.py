@@ -91,6 +91,17 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(core.test_key({"n_prompt": 512, "n_gen": 0, "n_depth": 0}), "pp512")
         self.assertEqual(core.test_key({"n_prompt": 0, "n_gen": 128, "n_depth": 8192}), "tg128_d8192")
 
+    def test_pinned_by_commit_not_version(self):
+        pin = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28"
+        self.assertEqual(core.extract_commit({"build_commit": "B1B770D"}), "b1b770d")
+        self.assertEqual(core.extract_commit({"build_commit": "", "version": "1.0.0-dev (build 1, commit b1b770d)"}), "b1b770d")
+        self.assertTrue(core.is_pinned("b1b770d", pin))
+        self.assertTrue(core.is_pinned("b1b770d9", pin))
+        self.assertFalse(core.is_pinned("b1b770", pin))  # too short
+        self.assertFalse(core.is_pinned("deadbee", pin))
+        self.assertFalse(core.is_pinned(None, pin))
+        self.assertIsNone(core.extract_commit({"version": "v1.0.0"}))  # a tag alone is not a commit
+
     def test_missing_test(self):
         s = core.load_suite()
         with self.assertRaises(core.BenchFailure):
