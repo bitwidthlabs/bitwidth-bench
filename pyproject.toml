@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitwidth-bench"
+version = "0.1.0"
+description = "Run the bitwidth.ai community llama.cpp benchmark suite and submit results."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+bitwidth-bench = "bitwidth_bench.cli:main"
+
+[tool.setuptools]
+packages = ["bitwidth_bench"]
+
+[tool.setuptools.package-data]
+bitwidth_bench = ["suite_v0.json"]
