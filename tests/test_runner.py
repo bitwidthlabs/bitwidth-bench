@@ -155,6 +155,80 @@ class CliTests(unittest.TestCase):
             code = cli.main(argv)
         return code, buf.getvalue()
 
+    # Live --dry-run must never execute llama-bench (that would load weights onto the GPU).
+    def _dry_run_env(self, tmp, content=b"tiny model bytes"):
+        import copy
+        suite = copy.deepcopy(core.load_suite("bitwidth-suite-v0"))
+        good = b"tiny model bytes"
+        for i, m in enumerate(suite["models"]):
+            m["file"] = f"tiny-{i}.gguf"
+            m["size_bytes"] = len(good)
+            m["sha256"] = hashlib.sha256(good).hexdigest()
+            (Path(tmp) / m["file"]).write_bytes(content)
+        marker = Path(tmp) / "llama-bench-was-executed"
+        fake = Path(tmp) / "llama-bench"
+        fake.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        fake.chmod(0o755)
+        return suite, fake, marker
+
+    def test_live_dry_run_never_executes_llama_bench(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite, fake, marker = self._dry_run_env(tmp)
+            out_file = Path(tmp) / "result.json"
+            with mock.patch.object(cli, "load_suite", return_value=suite), \
+                 mock.patch.object(core.subprocess, "Popen", side_effect=AssertionError("Popen in dry run")), \
+                 mock.patch.object(core.subprocess, "run", side_effect=AssertionError("subprocess.run in dry run")):
+                code, out = self.run_cli(["run", "--model-dir", tmp, "--llama-bench", str(fake), "--no-gpu-query",
+                                          "--dry-run", "--out", str(out_file)])
+            self.assertEqual(code, 0)
+            self.assertFalse(marker.exists(), "llama-bench was executed during --dry-run")
+            self.assertFalse(out_file.exists(), "--dry-run wrote a result file")
+            self.assertIn("2 models verified (size and sha256)", out)
+            self.assertIn("llama-bench was not executed", out)
+            lines = [l for l in out.splitlines() if l.startswith("  [")]
+            self.assertEqual(len(lines), 2 * len(suite["commands"]))
+            self.assertIn(f"[{suite['models'][0]['key']}] {fake} -m tiny-0.gguf -o json", out)
+            self.assertIn("-p 512,4096 -n 0 -d 0", out)
+        # Also without the subprocess guards: the real path still leaves no marker.
+        with tempfile.TemporaryDirectory() as tmp:
+            suite, fake, marker = self._dry_run_env(tmp)
+            with mock.patch.object(cli, "load_suite", return_value=suite):
+                code, _ = self.run_cli(["run", "--model-dir", tmp, "--llama-bench", str(fake), "--no-gpu-query", "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertFalse(marker.exists())
+
+    def test_live_run_does_execute_llama_bench(self):
+        # Control: without --dry-run the fake binary runs (and fails), proving the marker works.
+        with tempfile.TemporaryDirectory() as tmp:
+            suite, fake, marker = self._dry_run_env(tmp)
+            with mock.patch.object(cli, "load_suite", return_value=suite), \
+                 mock.patch.object(cli, "PowerSampler") as ps:
+                ps.return_value.start.return_value = ps.return_value
+                ps.return_value.summary.return_value = (None, None)
+                code, _ = self.run_cli(["run", "--model-dir", tmp, "--llama-bench", str(fake), "--no-gpu-query"])
+            self.assertEqual(code, 5)
+            self.assertTrue(marker.exists())
+
+    def test_dry_run_hash_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite, fake, marker = self._dry_run_env(tmp, content=b"tiny model bytez")
+            with mock.patch.object(cli, "load_suite", return_value=suite):
+                code, out = self.run_cli(["run", "--model-dir", tmp, "--llama-bench", str(fake), "--no-gpu-query", "--dry-run"])
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("would run", out)
+            self.assertFalse(marker.exists())
+
+    def test_dry_run_never_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite, fake, marker = self._dry_run_env(tmp)
+            (Path(tmp) / suite["models"][1]["file"]).unlink()
+            with mock.patch.object(cli, "load_suite", return_value=suite), \
+                 mock.patch.object(cli, "download_model", side_effect=AssertionError("download in dry run")):
+                code, _ = self.run_cli(["run", "--model-dir", tmp, "--llama-bench", str(fake), "--no-gpu-query",
+                                        "--dry-run", "--download"])
+            self.assertEqual(code, 3)
+            self.assertFalse(marker.exists())
+
     def test_dry_run_from_raw(self):
         code, out = self.run_cli(["run", "--suite", "bitwidth-suite-v0", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW,
                                   "--no-gpu-query", "--dry-run", "--description", "stock, see https://x.example /home/me/a"])

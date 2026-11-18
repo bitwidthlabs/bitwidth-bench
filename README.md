@@ -36,8 +36,13 @@ bitwidth-bench submit result.json
 ```
 
 Options: `--model qwen3.5-9b-q4_k_m|qwen3.8-27b-ud-q4_k_m|all`, `--model-dir DIR` (default `~/.cache/bitwidth-bench/models`),
-`--llama-bench PATH`, `--gpu-index N`, `--description "notes"`, `--dry-run` (print the JSON,
-write or send nothing). `submit --dry-run` shows what would be sent.
+`--llama-bench PATH`, `--gpu-index N`, `--description "notes"`, `--dry-run`. `submit --dry-run` shows what would be sent.
+
+`run --dry-run` checks the suite manifest and each model's size and sha256, prints the exact
+llama-bench command lines it would run, and exits 0. It never executes llama-bench, so no model
+is loaded onto the GPU, and it never downloads, writes or sends anything. A missing model or a
+hash mismatch still fails with a non-zero exit. With `--from-raw`, `--dry-run` prints the result
+JSON built from the saved outputs instead.
 
 The token is read only from `BITWIDTH_BENCH_TOKEN` and is never printed or written.
 The server, not the runner, sets the hardware id, trust label and submitter.

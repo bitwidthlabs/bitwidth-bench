@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 import urllib.error
@@ -68,6 +69,12 @@ def cmd_run(a: argparse.Namespace) -> int:
     host = host_facts()
     exe = None if from_raw else find_llama_bench(a.llama_bench)
 
+    # Live --dry-run: check the suite, the manifest and every model's size and
+    # sha256, then print the llama-bench command lines and stop. llama-bench is
+    # never executed (no model is loaded onto the GPU), nothing is downloaded,
+    # written or sent. --from-raw --dry-run still builds and prints the JSON.
+    plan_only = bool(a.dry_run and not from_raw)
+    plan: list[tuple[str, list[str]]] = []
     results = []
     notes: list[str] = []
     for key in keys:
@@ -79,6 +86,9 @@ def cmd_run(a: argparse.Namespace) -> int:
         else:
             path = model_dir / model["file"]
             if not path.exists():
+                if plan_only:
+                    raise BenchFailure(f"{model['file']} not in {model_dir.name}/; --dry-run never downloads. "
+                                       "Run without --dry-run and with --download to fetch it.", 3)
                 if not a.download:
                     raise BenchFailure(f"{model['file']} not in {model_dir.name}/; pass --download to fetch it from Hugging Face "
                                        f"({model['size_bytes'] / 1e9:.1f} GB)", 3)
@@ -86,6 +96,9 @@ def cmd_run(a: argparse.Namespace) -> int:
                 download_model(model, model_dir, progress=_progress("download", model["size_bytes"]))
             print(f"verifying sha256 of {model['file']}...", file=sys.stderr)
             verify_model(path, model, progress=_progress("sha256", model["size_bytes"]))
+            if plan_only:
+                plan.extend((key, argv) for argv in suite_commands(suite, model["file"]))
+                continue
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = str(a.gpu_index)  # v0 is single GPU
             sampler = PowerSampler(a.gpu_index).start()
@@ -106,6 +119,15 @@ def cmd_run(a: argparse.Namespace) -> int:
             built["record"]["hardware"]["vram_or_unified_gb"] = gpu["unified_gb"]
         results.append(built["record"])
         notes.extend(built["notes"])
+
+    if plan_only:
+        print(f"dry run: suite {suite['suite_version']} and manifest checked; "
+              f"{len(keys)} model{'s' if len(keys) != 1 else ''} verified (size and sha256).")
+        print("llama-bench was not executed: no model was loaded, and nothing was downloaded, written or sent.")
+        print(f"would run {len(plan)} command{'s' if len(plan) != 1 else ''} in the model directory, with CUDA_VISIBLE_DEVICES={a.gpu_index}:")
+        for key, argv in plan:
+            print(f"  [{key}] " + shlex.join([exe, *argv[1:]]))
+        return 0
 
     doc: dict[str, Any] = {"bitwidth_bench": __version__, "suite_version": suite["suite_version"], "results": results}
     text = json.dumps(doc, indent=2)
@@ -216,7 +238,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--description", help="optional plain-text notes (URLs and paths are stripped)")
     r.add_argument("--from-raw", nargs="+", metavar="JSON", help="build from saved llama-bench -o json outputs instead of running")
     r.add_argument("--no-gpu-query", action="store_true", help=argparse.SUPPRESS)
-    r.add_argument("--dry-run", action="store_true", help="print the JSON, write nothing")
+    r.add_argument("--dry-run", action="store_true",
+                   help="check the suite and model hashes, print the llama-bench commands, and exit; never runs llama-bench, "
+                        "downloads, writes or sends anything (with --from-raw: print the JSON)")
     r.set_defaults(fn=cmd_run)
 
     s = sub.add_parser("submit", help="upload a result file (token from env BITWIDTH_BENCH_TOKEN)")
