@@ -192,7 +192,7 @@ def host_facts() -> dict[str, Any]:
             if line.lower().startswith("model name"):
                 cpu = line.split(":", 1)[1].strip()
                 break
-    return {"os": f"{platform.system()} {platform.release()}".strip(), "cpu": cpu[:120] or None}
+    return {"cpu": cpu[:120] or None}
 
 
 class PowerSampler:
@@ -356,7 +356,7 @@ def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list
             "gpu": gpu_name, "gpu_count": 1, "vram_total_mib": vram,
             "vram_or_unified_gb": round(vram / 1024, 1) if vram else None,
             "driver": (gpu or {}).get("driver"), "cuda": (gpu or {}).get("cuda"), "backend": backend,
-            "os": host.get("os"), "cpu": host.get("cpu"), "power_limit_w": (gpu or {}).get("power_limit_w"),
+            "cpu": host.get("cpu"), "power_limit_w": (gpu or {}).get("power_limit_w"),
             "rented": False,
         },
         "engine": {
