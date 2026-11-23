@@ -68,6 +68,24 @@
       "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84",
       "size_bytes": 18323733440,
       "license": "Apache-2.0"
+    },
+    {
+      "id": "llama-3.1-8b-instruct-q4_k_m",
+      "repo": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+      "hf_commit": "600b0020115fd6b17f0752848fe7b5a1be686bcd",
+      "file": "Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+      "sha256": "b3bdbf23b47d7e6bb791c99b206deb169cd5a96362a9e3399028df2faacdc506",
+      "size_bytes": 4920739200,
+      "license": "Llama 3.1 Community License"
+    },
+    {
+      "id": "gemma-4-12b-it-q4_k_m",
+      "repo": "unsloth/gemma-4-12b-it-GGUF",
+      "hf_commit": "fc034cfff751157913579611efad8462ac1be606",
+      "file": "gemma-4-12b-it-Q4_K_M.gguf",
+      "sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+      "size_bytes": 7121861440,
+      "license": "Apache-2.0"
     }
   ],
   "commands": [
