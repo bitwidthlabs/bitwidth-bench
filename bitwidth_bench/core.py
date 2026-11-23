@@ -48,7 +48,7 @@ def normalize_suite(doc: dict[str, Any]) -> dict[str, Any]:
     models = []
     for m in doc["models"]:
         base = re.sub(r"\.gguf$", "", m["file"], flags=re.I)
-        q = re.search(r"-((?:UD-)?I?Q\d\w*)$", base, re.I)
+        q = re.search(r"-((?:UD-)?I?Q\d\w*|MXFP4(?:_MOE)?)$", base, re.I)
         models.append({
             "key": m["id"], "id": m["id"],
             "label": (base[: -len(q.group(0))] + " " + q.group(1)) if q else base,

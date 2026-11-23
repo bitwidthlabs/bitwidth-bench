@@ -18,7 +18,7 @@ RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
 
 # Benchmark Lab's suite-v0.json, pinned by sha256. The API repo pins the same
 # hash in its CI test, so either copy drifting fails CI. No env needed.
-SUITE_V0_SHA256 = "a8d874a77ba46a0c86d9ae1e74f7314a437d0e1545f7a7293fd946f46d1b6dc6"
+SUITE_V0_SHA256 = "4f7908535e1cfdb5648a136b5b16390b3cd7686d021e6cc1b54cafe027332d5b"
 
 
 class SuiteTests(unittest.TestCase):
@@ -40,6 +40,36 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(keys["qwen3.8-27b-ud-q4_k_m"]["sha256"], "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529")
         self.assertEqual(keys["qwen3.5-9b-q4_k_m"]["size_bytes"], 5680522464)
         self.assertEqual(keys["qwen3.8-27b-ud-q4_k_m"]["size_bytes"], 16564259744)
+        # Batch 1 of the 5090 baseline fill (appended after the two Qwen pins, order fixed).
+        self.assertEqual([m["key"] for m in s["models"]], [
+            "qwen3.5-9b-q4_k_m", "qwen3.8-27b-ud-q4_k_m", "gpt-oss-20b-mxfp4",
+            "mistral-small-3.2-24b-instruct-2506-q4_k_m", "gemma-4-26b-a4b-it-ud-q4_k_m",
+            "qwen3.6-35b-a3b-ud-q4_k_m", "gemma-4-31b-it-q4_k_m"])
+        batch1 = {
+            "gpt-oss-20b-mxfp4": ("ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", "gpt-oss-20b-MXFP4.gguf",
+                                  12109566624, "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901", "MXFP4"),
+            "mistral-small-3.2-24b-instruct-2506-q4_k_m": ("unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF", "b750ec2299225e492f1bd27cab88a0a595fa848f",
+                                  "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf", 14333922848,
+                                  "a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c", "Q4_K_M"),
+            "gemma-4-26b-a4b-it-ud-q4_k_m": ("unsloth/gemma-4-26B-A4B-it-GGUF", "c099eb48e663fd284577b04978a94ffccb261841",
+                                  "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 16947541728,
+                                  "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f", "UD-Q4_K_M"),
+            "qwen3.6-35b-a3b-ud-q4_k_m": ("unsloth/Qwen3.6-35B-A3B-GGUF", "a483e9e6cbd595906af30beda3187c2663a1118c",
+                                  "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", 22134528992,
+                                  "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61", "UD-Q4_K_M"),
+            "gemma-4-31b-it-q4_k_m": ("unsloth/gemma-4-31B-it-GGUF", "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+                                  "gemma-4-31B-it-Q4_K_M.gguf", 18323733440,
+                                  "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84", "Q4_K_M"),
+        }
+        for key, (repo, commit, f, size, sha, quant) in batch1.items():
+            m = keys[key]
+            self.assertEqual((m["repo"], m["repo_commit"], m["file"], m["size_bytes"], m["sha256"], m["quant"]),
+                             (repo, commit, f, size, sha, quant), key)
+            self.assertEqual(m["license"], "Apache-2.0", key)
+        self.assertEqual(keys["qwen3.8-27b-ud-q4_k_m"]["quant"], "UD-Q4_K_M")
+        self.assertEqual(keys["gpt-oss-20b-mxfp4"]["label"], "gpt-oss-20b MXFP4")
+        self.assertNotIn("llama-3.1-8b-instruct-q4_k_m", keys)
+        self.assertNotIn("gemma-4-12b-it-q4_k_m", keys)
         self.assertTrue(s["llama_cpp_pin"]["commit"].startswith("b1b770d9"))
         cmds = core.suite_commands(s, "X.gguf")
         self.assertEqual(" ".join(cmds[0]), "llama-bench -m X.gguf -o json -r 3 -fa on -ngl 99 -ctk f16 -ctv f16 -p 512,4096 -n 0 -d 0")
@@ -183,10 +213,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertFalse(marker.exists(), "llama-bench was executed during --dry-run")
             self.assertFalse(out_file.exists(), "--dry-run wrote a result file")
-            self.assertIn("2 models verified (size and sha256)", out)
+            self.assertIn(f"{len(suite['models'])} models verified (size and sha256)", out)
             self.assertIn("llama-bench was not executed", out)
             lines = [l for l in out.splitlines() if l.startswith("  [")]
-            self.assertEqual(len(lines), 2 * len(suite["commands"]))
+            self.assertEqual(len(lines), len(suite["models"]) * len(suite["commands"]))
             self.assertIn(f"[{suite['models'][0]['key']}] {fake} -m tiny-0.gguf -o json", out)
             self.assertIn("-p 512,4096 -n 0 -d 0", out)
         # Also without the subprocess guards: the real path still leaves no marker.
