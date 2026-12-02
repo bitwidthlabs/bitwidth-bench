@@ -37,7 +37,9 @@ larger files may not fit in 24 GB of VRAM.
 ## Use
 
 ```bash
-pip install .            # or: python3 -m bitwidth_bench ...
+pip install git+https://github.com/bitwidthlabs/bitwidth-bench@v0.1.1
+# or, from a local clone: pip install .
+# or: python3 -m bitwidth_bench ...
 bitwidth-bench run --suite bitwidth-suite-v0 --model qwen3.5-9b-q4_k_m --download --out result.json
 export BITWIDTH_BENCH_TOKEN=...   # create one on your bitwidth.ai account page
 bitwidth-bench submit result.json
