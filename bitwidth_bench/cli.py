@@ -1,6 +1,8 @@
 """bitwidth-bench command line.
 
   bitwidth-bench run --suite bitwidth-suite-v0 --out result.json
+  bitwidth-bench run --suite bitwidth-suite-v1 --out result.json   (adds 1/2/4/8/10 concurrent streams)
+  bitwidth-bench serve-bench --base-url http://127.0.0.1:8000 --served-model NAME --runtime vLLM --out lab.json
   bitwidth-bench submit result.json        (token from env BITWIDTH_BENCH_TOKEN)
 """
 from __future__ import annotations
@@ -18,9 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from . import ms_client
 from .core import (
-    USER_AGENT, BenchFailure, PowerSampler, build_record, download_model, find_llama_bench, host_facts,
-    load_suite, nvidia_info, parse_llama_json, run_llama_bench, suite_commands, suite_model, verify_model,
+    USER_AGENT, BenchFailure, PowerSampler, ServerProcess, build_record, concurrency_block, download_model,
+    find_llama_bench, find_llama_server, host_facts, is_pinned, load_suite, nvidia_info, parse_llama_json,
+    run_llama_bench, server_argv, server_build, suite_commands, suite_model, verify_model,
 )
 from .redact import Redactor
 
@@ -54,8 +58,42 @@ def _unified_gb() -> float | None:
     return None
 
 
+def parse_streams(raw: str | None, conc: dict[str, Any]) -> list[int]:
+    allowed = list(conc.get("levels") or ms_client.LEVELS)
+    if not raw:
+        return allowed
+    try:
+        levels = sorted({int(x) for x in str(raw).split(",") if x.strip()})
+    except ValueError:
+        raise BenchFailure("--streams takes a comma list such as 1,2,4,8,10", 2)
+    bad = [n for n in levels if n not in allowed]
+    if bad or not levels:
+        raise BenchFailure("--streams must be a subset of " + ",".join(map(str, allowed)), 2)
+    if 1 not in levels:
+        raise BenchFailure("--streams must include 1", 2)
+    return levels
+
+
+def _measure_kwargs(conc: dict[str, Any], levels: list[int]) -> dict[str, Any]:
+    return dict(levels=levels, prompt_tokens=int(conc["prompt_tokens"]), gen_tokens=int(conc["gen_tokens"]),
+                rounds=int(conc["rounds"]), ttft_min_samples=int(conc["ttft_min_samples"]),
+                warmup=[n for n in conc.get("warmup") or [] if n <= max(levels)],
+                temperature=conc.get("temperature", 0), seed=int(conc.get("seed", 1)),
+                idle_s=float(conc.get("idle_s", 2)), round_timeout_s=float(conc.get("round_timeout_s", 600)))
+
+
+def _log(msg: str) -> None:
+    print("  " + msg, file=sys.stderr)
+
+
 def cmd_run(a: argparse.Namespace) -> int:
     suite = load_suite(a.suite)
+    conc = suite.get("concurrency") if not a.skip_streams else None
+    levels = parse_streams(a.streams, conc) if conc else []
+    if a.from_raw_http and not conc:
+        raise BenchFailure("--from-raw-http needs a suite with multi-stream tests (bitwidth-suite-v1) and no --skip-streams", 2)
+    if a.from_raw and conc and not a.from_raw_http:
+        raise BenchFailure("--from-raw with a multi-stream suite also needs --from-raw-http (or pass --skip-streams)", 2)
     keys = [m["key"] for m in suite["models"]] if a.model == "all" else [a.model]
     model_dir = Path(a.model_dir).expanduser()
     redactor = Redactor(paths=[str(model_dir), str(Path.cwd())])
@@ -68,6 +106,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         gpu["unified_gb"] = _unified_gb()
     host = host_facts()
     exe = None if from_raw else find_llama_bench(a.llama_bench)
+    srv_exe = find_llama_server(a.llama_server) if (conc and not from_raw) else None
 
     # Live --dry-run: check the suite, the manifest and every model's size and
     # sha256, then print the llama-bench command lines and stop. llama-bench is
@@ -98,6 +137,8 @@ def cmd_run(a: argparse.Namespace) -> int:
             verify_model(path, model, progress=_progress("sha256", model["size_bytes"]))
             if plan_only:
                 plan.extend((key, argv) for argv in suite_commands(suite, model["file"]))
+                if conc:
+                    plan.append((key, ["llama-server", *server_argv(suite, model["file"])[1:], "--host", "127.0.0.1", "--port", "<free>"]))
                 continue
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = str(a.gpu_index)  # v0 is single GPU
@@ -110,13 +151,50 @@ def cmd_run(a: argparse.Namespace) -> int:
             finally:
                 sampler.stop()
             power, memory = sampler.summary((gpu or {}).get("power_limit_w"), (gpu or {}).get("vram_total_mib"))
+        concurrency = http_load = None
+        if conc:
+            if from_raw:
+                dump = json.loads(Path(a.from_raw_http).read_text())
+                srv = dump.get("server") or {}
+            else:
+                srv = server_build(srv_exe)
+                proc = ServerProcess(srv_exe, server_argv(suite, model["file"]), model_dir, env).start()
+                sampler = PowerSampler(a.gpu_index).start()
+                try:
+                    print("starting llama-server (" + str(max(levels)) + " slots, loopback only)...", file=sys.stderr)
+                    ep = ms_client.Endpoint(f"http://127.0.0.1:{proc.port}")
+                    try:
+                        ms_client.wait_healthy(ep, a.server_timeout, proc.alive)
+                    except BenchFailure as e:
+                        raise BenchFailure(f"{e} {proc.tail()}".strip(), e.code)
+                    dump = ms_client.measure(ep, model=None, power=sampler, log=_log, **_measure_kwargs(conc, levels))
+                finally:
+                    sampler.stop()
+                    proc.stop()
+                dump["server"] = srv
+                if a.save_http:
+                    Path(a.save_http).write_text(json.dumps(dump) + "\n")
+            summary = ms_client.summarize(dump)
+            pin = suite["llama_cpp_pin"]["commit"]
+            server_info = {"name": "llama-server", "build_commit": srv.get("build_commit"), "build_number": srv.get("build_number"),
+                           "pinned": is_pinned(srv.get("build_commit"), pin),
+                           "command": " ".join(server_argv(suite, model["file"]))}
+            if not server_info["pinned"]:
+                notes.append(f"llama-server build {srv.get('build_commit')} is not the suite pin {suite['llama_cpp_pin']['tag']}.")
+            concurrency = concurrency_block(summary, method="openai-completions-stream", server=server_info)
+            if levels != list(conc.get("levels") or []):
+                concurrency["partial"] = True
+            http_load = ms_client.raw_for_record(dump)
         built = build_record(
             suite=suite, model=model, raw_runs=raw_runs, gpu=gpu, host=host, power=power, memory=memory,
             started=started, finished=time.time(), description=redactor.text(a.description) if a.description else None,
-            redactor=redactor,
+            redactor=redactor, concurrency=concurrency, http_load=http_load,
         )
         if gpu and gpu.get("unified_gb"):
             built["record"]["hardware"]["vram_or_unified_gb"] = gpu["unified_gb"]
+        if a.skip_streams and suite.get("compatible_with"):
+            # Same llama-bench tests as the compatible suite: say so instead of claiming v1.
+            built["record"]["community"]["suite_version"] = suite["compatible_with"][0]
         results.append(built["record"])
         notes.extend(built["notes"])
 
@@ -124,12 +202,18 @@ def cmd_run(a: argparse.Namespace) -> int:
         print(f"dry run: suite {suite['suite_version']} and manifest checked; "
               f"{len(keys)} model{'s' if len(keys) != 1 else ''} verified (size and sha256).")
         print("llama-bench was not executed: no model was loaded, and nothing was downloaded, written or sent.")
+        if conc:
+            c = conc
+            print(f"multi-stream plan: streams {','.join(map(str, levels))}, {c['rounds']} rounds each, "
+                  f"{c['prompt_tokens']}-token prompts, {c['gen_tokens']} generated tokens (ignore_eos, temperature 0), "
+                  f"TTFT topped up to {c['ttft_min_samples']} samples; llama-server was not started.")
         print(f"would run {len(plan)} command{'s' if len(plan) != 1 else ''} in the model directory, with CUDA_VISIBLE_DEVICES={a.gpu_index}:")
         for key, argv in plan:
             print(f"  [{key}] " + shlex.join([exe, *argv[1:]]))
         return 0
 
-    doc: dict[str, Any] = {"bitwidth_bench": __version__, "suite_version": suite["suite_version"], "results": results}
+    sv = results[0]["community"]["suite_version"] if results else suite["suite_version"]
+    doc: dict[str, Any] = {"bitwidth_bench": __version__, "suite_version": sv, "results": results}
     text = json.dumps(doc, indent=2)
     for n in sorted(set(notes)):
         _err("note: " + n)
@@ -139,6 +223,64 @@ def cmd_run(a: argparse.Namespace) -> int:
         Path(a.out).write_text(text + "\n")
         print(f"wrote {a.out} ({len(results)} result{'s' if len(results) != 1 else ''}). Review it, then: bitwidth-bench submit {a.out}",
               file=sys.stderr)
+    return 0
+
+
+def cmd_serve_bench(a: argparse.Namespace) -> int:
+    """Multi-stream test against any OpenAI-compatible server. Writes a Lab packet (not a suite result)."""
+    suite = load_suite(a.suite)
+    conc = suite.get("concurrency")
+    if not conc:
+        raise BenchFailure(f"{a.suite} has no multi-stream tests; use bitwidth-suite-v1", 2)
+    levels = parse_streams(a.streams, conc)
+    ep = ms_client.Endpoint(a.base_url, allow_remote=a.allow_remote)
+    redactor = Redactor(paths=[str(Path.cwd())])
+    kw = _measure_kwargs(conc, levels)
+    if a.dry_run:
+        print(f"dry run: would send {kw['rounds']} rounds at streams {','.join(map(str, levels))} to the server "
+              f"({kw['prompt_tokens']}-token prompts, {kw['gen_tokens']} generated tokens). Nothing was sent.")
+        return 0
+    if a.from_raw_http:
+        dump = json.loads(Path(a.from_raw_http).read_text())
+    else:
+        ms_client.wait_healthy(ep, 30)
+        local = ep.host in ("127.0.0.1", "localhost", "::1")
+        sampler = PowerSampler(a.gpu_index).start() if local and not a.no_gpu_query else None
+        started = time.time()
+        try:
+            dump = ms_client.measure(ep, model=a.served_model, power=sampler, log=_log, **kw)
+        finally:
+            if sampler:
+                sampler.stop()
+        dump["started"], dump["finished"] = started, time.time()
+        if a.save_http:
+            Path(a.save_http).write_text(json.dumps(dump) + "\n")
+    gpu = nvidia_info(a.gpu_index) if not a.no_gpu_query and ep.host in ("127.0.0.1", "localhost", "::1") else None
+    summary = ms_client.summarize(dump)
+    conc_block = concurrency_block(summary, method="openai-completions-stream",
+                                   server={"name": a.runtime, "version": a.runtime_version, "pinned": False})
+    if levels != list(conc.get("levels") or []):
+        conc_block["partial"] = True
+    iso = lambda t: None if t is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+    rec = {
+        "schema": "benchlab.v1", "status": "complete",
+        "model": {"label": a.model_label or a.served_model, "repo": a.model_repo, "quant": a.quant},
+        "hardware": {"gpu": (gpu or {}).get("gpu"), "gpu_count": a.gpu_count, "driver": (gpu or {}).get("driver"),
+                     "cuda": (gpu or {}).get("cuda"), "power_limit_w": (gpu or {}).get("power_limit_w")},
+        "engine": {"name": a.runtime, "version": a.runtime_version},
+        "concurrency": conc_block,
+        "timing": {"started_at": iso(dump.get("started")), "finished_at": iso(dump.get("finished"))},
+        "community": {"suite_version": suite["suite_version"], "runner_version": __version__, "kind": "serve-bench",
+                      "model_key": None, "description": redactor.text(a.description) if a.description else None},
+        "raw": {"http_load": ms_client.raw_for_record(dump)},
+    }
+    clean = redactor.deep(rec)
+    text = json.dumps(clean, indent=2)
+    if a.out:
+        Path(a.out).write_text(text + "\n")
+        print(f"wrote {a.out}. This is a Bitwidth Labs packet (import_lab_result.py), not a suite result for submit.", file=sys.stderr)
+    else:
+        print(text)
     return 0
 
 
@@ -208,6 +350,9 @@ def cmd_submit(a: argparse.Namespace) -> int:
     token = os.environ.get("BITWIDTH_BENCH_TOKEN", "").strip()
     if not token:
         raise BenchFailure("set BITWIDTH_BENCH_TOKEN (create one on your bitwidth.ai account page)", 2)
+    for rec in results:
+        if (rec.get("community") or {}).get("kind") == "serve-bench":
+            raise BenchFailure("serve-bench files are Bitwidth Labs packets, not suite results; they cannot be submitted", 2)
     failed = 0
     for rec in results:
         status, payload = post_json(url, token, rec)
@@ -238,10 +383,37 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--description", help="optional plain-text notes (URLs and paths are stripped)")
     r.add_argument("--from-raw", nargs="+", metavar="JSON", help="build from saved llama-bench -o json outputs instead of running")
     r.add_argument("--no-gpu-query", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--streams", help="multi-stream levels to run (default: all of 1,2,4,8,10; must include 1)")
+    r.add_argument("--skip-streams", action="store_true", help="run the llama-bench tests only (a suite-v0 record)")
+    r.add_argument("--llama-server", help="path to llama-server from the same llama.cpp pin (default: PATH)")
+    r.add_argument("--server-timeout", type=int, default=900, help="seconds to wait for llama-server to load the model")
+    r.add_argument("--save-http", metavar="JSON", help="also save the full multi-stream timings (for --from-raw-http)")
+    r.add_argument("--from-raw-http", metavar="JSON", help="with --from-raw: rebuild the multi-stream part from a --save-http file")
     r.add_argument("--dry-run", action="store_true",
                    help="check the suite and model hashes, print the llama-bench commands, and exit; never runs llama-bench, "
                         "downloads, writes or sends anything (with --from-raw: print the JSON)")
     r.set_defaults(fn=cmd_run)
+
+    b = sub.add_parser("serve-bench", help="multi-stream test against an OpenAI-compatible server (Bitwidth Labs packet)")
+    b.add_argument("--base-url", required=True, help="server root, e.g. http://127.0.0.1:8000 (never written to the file)")
+    b.add_argument("--served-model", help="model name the server expects in requests")
+    b.add_argument("--runtime", required=True, help="runtime name, e.g. vLLM, SGLang, llama.cpp")
+    b.add_argument("--runtime-version")
+    b.add_argument("--model-label")
+    b.add_argument("--model-repo")
+    b.add_argument("--quant")
+    b.add_argument("--gpu-count", type=int, default=1)
+    b.add_argument("--gpu-index", type=int, default=0)
+    b.add_argument("--suite", default="bitwidth-suite-v1")
+    b.add_argument("--streams")
+    b.add_argument("--allow-remote", action="store_true", help="allow a non-loopback --base-url (no power sampling then)")
+    b.add_argument("--description")
+    b.add_argument("--out")
+    b.add_argument("--save-http", metavar="JSON")
+    b.add_argument("--from-raw-http", metavar="JSON")
+    b.add_argument("--no-gpu-query", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--dry-run", action="store_true")
+    b.set_defaults(fn=cmd_serve_bench)
 
     s = sub.add_parser("submit", help="upload a result file (token from env BITWIDTH_BENCH_TOKEN)")
     s.add_argument("file", help="result file from `run`, or - for stdin")
