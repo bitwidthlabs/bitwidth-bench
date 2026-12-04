@@ -8,7 +8,7 @@ MIT licensed. Python 3.9+, no dependencies.
 
 - Checks that `llama-bench` (llama.cpp, pin: `v1.0.0`, commit `b1b770d9`) is installed.
   Other builds work, and their results go on a separate "other build" row.
-- Downloads the pinned GGUFs (nine in v0) from Hugging Face (commit-pinned URLs) or uses
+- Downloads the pinned GGUFs (fifteen in v0) from Hugging Face (commit-pinned URLs) or uses
   your copies, and **refuses any file whose size or SHA-256 does not match the suite**.
 - Runs the two official commands per model (pp512, pp4096, tg128, tg128 at depth 8192;
   3 repetitions, flash attention on, full offload, single GPU).
@@ -29,6 +29,12 @@ MIT licensed. Python 3.9+, no dependencies.
 | `gemma-4-31b-it-q4_k_m` | `gemma-4-31B-it-Q4_K_M.gguf` (18.32 GB, Apache-2.0) | `38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84` |
 | `llama-3.1-8b-instruct-q4_k_m` | `Llama-3.1-8B-Instruct-Q4_K_M.gguf` (4.92 GB, Llama 3.1 Community License) | `b3bdbf23b47d7e6bb791c99b206deb169cd5a96362a9e3399028df2faacdc506` |
 | `gemma-4-12b-it-q4_k_m` | `gemma-4-12b-it-Q4_K_M.gguf` (7.12 GB, Apache-2.0) | `0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42` |
+| `qwen3.6-35b-a3b-q4_k_m` | `Qwen3.6-35B-A3B-Q4_K_M.gguf` (21.17 GB, Apache-2.0) | `4ac6a06bce551257267f49ad2226f8671a22519ccc1a4dde9d5b433d1f2a410d` |
+| `qwen3.8-27b-q4_k_m` | `Qwen3.8-27B-Q4_K_M.gguf` (16.81 GB, Apache-2.0) | `e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520` |
+| `qwen3.8-27b-iq4_nl` | `Qwen3.8-27B-IQ4_NL.gguf` (16.34 GB, Apache-2.0) | `466c6714b0eca21c032690c801391a3c1e8f464ef01bbf420b70840027590c38` |
+| `ornith-1.5-35b-a3b-q4_k_m` | `Ornith-1.5-35B-Q4_K_M.gguf` (21.71 GB, MIT) | `42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f` |
+| `gemma-4-12b-it-q8_0` | `gemma-4-12B-it-Q8_0.gguf` (12.67 GB, Apache-2.0) | `2faa985631539ea4007adfdfd73565bf99ee3c31b22f7b9fa9508ca1db993603` |
+| `gemma-4-26b-a4b-it-qat-q4_0` | `gemma-4-26B-A4B-it-QAT-Q4_0.gguf` (14.44 GB, Apache-2.0) | `a586dac572e606b1f2ad0011f7465aa1dffdb0f6516c5b5809fab35857865389` |
 
 Run one model at a time with `--model <id>`. The two Qwen models together take roughly
 10 to 20 minutes on an RTX 3090 once the files are on disk (estimate, not measured); the

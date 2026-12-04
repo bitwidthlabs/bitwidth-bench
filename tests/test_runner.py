@@ -18,7 +18,7 @@ RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
 
 # Benchmark Lab's suite-v0.json, pinned by sha256. The API repo pins the same
 # hash in its CI test, so either copy drifting fails CI. No env needed.
-SUITE_V0_SHA256 = "dde9f9d611c135b5f58a4867a02dd4bc4071ef9ed7d66ab9c70a72daf9b8eb56"
+SUITE_V0_SHA256 = "de41c6d830e5c164f2628850a00ac041950050457f1930ed29d20af081249a4b"
 
 
 class SuiteTests(unittest.TestCase):
@@ -45,7 +45,9 @@ class SuiteTests(unittest.TestCase):
             "qwen3.5-9b-q4_k_m", "qwen3.8-27b-ud-q4_k_m", "gpt-oss-20b-mxfp4",
             "mistral-small-3.2-24b-instruct-2506-q4_k_m", "gemma-4-26b-a4b-it-ud-q4_k_m",
             "qwen3.6-35b-a3b-ud-q4_k_m", "gemma-4-31b-it-q4_k_m",
-            "llama-3.1-8b-instruct-q4_k_m", "gemma-4-12b-it-q4_k_m"])
+            "llama-3.1-8b-instruct-q4_k_m", "gemma-4-12b-it-q4_k_m",
+            "qwen3.6-35b-a3b-q4_k_m", "qwen3.8-27b-q4_k_m", "qwen3.8-27b-iq4_nl",
+            "ornith-1.5-35b-a3b-q4_k_m", "gemma-4-12b-it-q8_0", "gemma-4-26b-a4b-it-qat-q4_0"])
         batch1 = {
             "gpt-oss-20b-mxfp4": ("ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", "gpt-oss-20b-MXFP4.gguf",
                                   12109566624, "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901", "MXFP4"),
@@ -84,6 +86,33 @@ class SuiteTests(unittest.TestCase):
             self.assertEqual((m["repo"], m["repo_commit"], m["file"], m["size_bytes"], m["sha256"], m["quant"], m["license"]),
                              (repo, commit, f, size, sha, quant, lic), key)
         self.assertEqual(keys["llama-3.1-8b-instruct-q4_k_m"]["label"], "Llama-3.1-8B-Instruct Q4_K_M")
+        # Batch 3: six verified kind-A pins, appended after batch 2.
+        batch3 = {
+            "qwen3.6-35b-a3b-q4_k_m": ("lmstudio-community/Qwen3.6-35B-A3B-GGUF", "68a34855558af61cbef0324d31f411be8a506b08",
+                                  "Qwen3.6-35B-A3B-Q4_K_M.gguf", 21166757728,
+                                  "4ac6a06bce551257267f49ad2226f8671a22519ccc1a4dde9d5b433d1f2a410d", "Q4_K_M", "Apache-2.0"),
+            "qwen3.8-27b-q4_k_m": ("lmstudio-community/Qwen3.8-27B-GGUF", "5a7da681f60570ab5b439a587e912d2e5eddb582",
+                                  "Qwen3.8-27B-Q4_K_M.gguf", 16810714336,
+                                  "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520", "Q4_K_M", "Apache-2.0"),
+            "qwen3.8-27b-iq4_nl": ("unsloth/Qwen3.8-27B-GGUF", "f1bfb127c64f7072bdd2cad55f258b9c8b2910fe",
+                                  "Qwen3.8-27B-IQ4_NL.gguf", 16337628128,
+                                  "466c6714b0eca21c032690c801391a3c1e8f464ef01bbf420b70840027590c38", "IQ4_NL", "Apache-2.0"),
+            "ornith-1.5-35b-a3b-q4_k_m": ("ornith-ai/Ornith-1.5-35B-A3B-GGUF", "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+                                  "Ornith-1.5-35B-Q4_K_M.gguf", 21713463040,
+                                  "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f", "Q4_K_M", "MIT"),
+            "gemma-4-12b-it-q8_0": ("lmstudio-community/gemma-4-12B-it-GGUF", "40b870babe39398ce917bbf4b4ff9b5a1f12710e",
+                                  "gemma-4-12B-it-Q8_0.gguf", 12669648544,
+                                  "2faa985631539ea4007adfdfd73565bf99ee3c31b22f7b9fa9508ca1db993603", "Q8_0", "Apache-2.0"),
+            "gemma-4-26b-a4b-it-qat-q4_0": ("lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF", "0100791afcfc646ad7243c5443d53870e63f0976",
+                                  "gemma-4-26B-A4B-it-QAT-Q4_0.gguf", 14439363264,
+                                  "a586dac572e606b1f2ad0011f7465aa1dffdb0f6516c5b5809fab35857865389", "Q4_0", "Apache-2.0"),
+        }
+        for key, (repo, commit, f, size, sha, quant, lic) in batch3.items():
+            m = keys[key]
+            self.assertEqual((m["repo"], m["repo_commit"], m["file"], m["size_bytes"], m["sha256"], m["quant"], m["license"]),
+                             (repo, commit, f, size, sha, quant, lic), key)
+        self.assertEqual(keys["qwen3.8-27b-iq4_nl"]["label"], "Qwen3.8-27B IQ4_NL")
+        self.assertEqual(keys["gemma-4-26b-a4b-it-qat-q4_0"]["label"], "gemma-4-26B-A4B-it-QAT Q4_0")
         self.assertTrue(s["llama_cpp_pin"]["commit"].startswith("b1b770d9"))
         cmds = core.suite_commands(s, "X.gguf")
         self.assertEqual(" ".join(cmds[0]), "llama-bench -m X.gguf -o json -r 3 -fa on -ngl 99 -ctk f16 -ctv f16 -p 512,4096 -n 0 -d 0")

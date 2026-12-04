@@ -228,7 +228,7 @@ def parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="run the pinned suite and write a result file")
     r.add_argument("--suite", default="bitwidth-suite-v0")
-    r.add_argument("--model", default="all", help="a manifest model id from the suite (for example qwen3.5-9b-q4_k_m or gpt-oss-20b-mxfp4; see the README for all nine) or all (default; runs every model, so name one model per run)")
+    r.add_argument("--model", default="all", help="a manifest model id from the suite (for example qwen3.5-9b-q4_k_m or gpt-oss-20b-mxfp4; see the README for all fifteen) or all (default; runs every model, so name one model per run)")
     r.add_argument("--out", help="write the result file here (default: print)")
     r.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR), help="where the pinned GGUFs live")
     r.add_argument("--download", action="store_true", help="fetch missing GGUFs from Hugging Face (commit-pinned)")
