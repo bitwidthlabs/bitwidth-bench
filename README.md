@@ -1,7 +1,7 @@
 # bitwidth-bench
 
 Run the [bitwidth.ai](https://bitwidth.ai) community llama.cpp benchmark suite
-(`bitwidth-suite-v0`) on your own GPU and submit the result to the leaderboard.
+(`bitwidth-suite-v0`, and `bitwidth-suite-v1` with multi-stream tests) on your own GPU and submit the result to the leaderboard.
 MIT licensed. Python 3.9+, no dependencies.
 
 ## What it does
@@ -43,7 +43,7 @@ larger files may not fit in 24 GB of VRAM.
 ## Use
 
 ```bash
-pip install git+https://github.com/bitwidthlabs/bitwidth-bench@v0.1.1
+pip install git+https://github.com/bitwidthlabs/bitwidth-bench@v0.2.0
 # or, from a local clone: pip install .
 # or: python3 -m bitwidth_bench ...
 bitwidth-bench run --suite bitwidth-suite-v0 --model qwen3.5-9b-q4_k_m --download --out result.json
@@ -59,6 +59,60 @@ llama-bench command lines it would run, and exits 0. It never executes llama-ben
 is loaded onto the GPU, and it never downloads, writes or sends anything. A missing model or a
 hash mismatch still fails with a non-zero exit. With `--from-raw`, `--dry-run` prints the result
 JSON built from the saved outputs instead.
+
+## Multi-stream (bitwidth-suite-v1)
+
+`bitwidth-suite-v1` runs the same four llama-bench tests as v0 (same models, pin and command
+lines, so v1 rows rank on the same board), then measures **1, 2, 4, 8 and 10 concurrent streams**
+through `llama-server` from the same llama.cpp pin:
+
+```bash
+bitwidth-bench run --suite bitwidth-suite-v1 --model qwen3.5-9b-q4_k_m --out result.json
+```
+
+- The runner starts `llama-server` itself on loopback (`--parallel 10 --kv-unified --kv-unified-per-slot 1024`,
+  flash attention on, f16 KV, full offload), waits for it to load, and stops it afterwards. Host and port are never recorded.
+  Pass `--llama-server PATH` if it is not on PATH. Build it from the pinned tree: `cmake --build build --target llama-server`.
+- Every request uses a 512-token prompt (token ids from the server's `/tokenize`, with a unique prefix per request so no
+  prompt is cached), generates exactly 256 tokens (`ignore_eos`, temperature 0) and streams over `/v1/completions`.
+  All N requests of a round start together.
+- Warmup: one round at 1 and at 10 streams. Then 5 measured rounds per level. Time to first token is topped up with
+  one-token rounds to at least 20 samples per level.
+- Per level: total decode tok/s (sum of per-stream rates, median of rounds, with min and max), per-stream decode tok/s
+  (median and p10), end-to-end tok/s, prefill tok/s, TTFT p50/p95, inter-token latency p50/p95, and average and peak GPU power.
+  A level that fails twice is recorded as failed with null values. Nothing is estimated.
+- `--streams 1,2,8` runs a subset (it must include 1); the record is marked partial. `--skip-streams` runs the
+  llama-bench tests only and writes a v0 record. `--save-http FILE` keeps the full timings, and
+  `--from-raw ... --from-raw-http FILE` rebuilds a record from saved outputs.
+- `--dry-run` also prints the llama-server command and the request plan. It never starts the server.
+
+### Method
+
+The multi-stream test is modeled on [llama-benchy](https://github.com/eugr/llama-benchy) and on
+[sparkrun](https://sparkrun.dev/tutorials/benchmarking/), which runs llama-benchy as its default
+performance benchmark. Like them, it sends N requests at once to an OpenAI-compatible server
+(`--concurrency` in llama-benchy) and reports total and per-request tok/s and time to first token.
+It differs in some details: it uses `/v1/completions` (llama-benchy uses `/v1/chat/completions`),
+the suite shape is 512-token prompts and 256 generated tokens, and the levels are fixed at
+1, 2, 4, 8 and 10 streams.
+
+### Optional sparkrun-style shape (non-default, non-suite)
+
+```bash
+bitwidth-bench run --suite bitwidth-suite-v1 --shape sparkrun --model qwen3.5-9b-q4_k_m --out nonsuite.json
+```
+
+`--shape sparkrun` uses 2048-token prompts and 128 generated tokens, the shape in sparkrun's
+benchmarking tutorial (`-b pp=2048 -b tg=128`). The default is `--shape suite` (512 and 256).
+The llama-server the runner starts gets `--kv-unified-per-slot 2560` so a 2048 + 128 token request
+fits in a slot. The file is labeled non-suite (`community.kind: "non-suite"`, with a note in the
+description), `submit` refuses it, and the leaderboard API rejects the different shape for suite-v1
+rows. `serve-bench` accepts `--shape sparkrun` too; its files are Bitwidth Labs packets anyway.
+
+`bitwidth-bench serve-bench --base-url http://127.0.0.1:PORT --served-model NAME --runtime vLLM --out lab.json`
+runs the same client against any OpenAI-compatible server (vLLM, SGLang, LM Studio, llama-server you started).
+The file is a Bitwidth Labs packet for the separate Labs section, not a suite result, and `submit` refuses it.
+A non-loopback `--base-url` needs `--allow-remote` (power is then not sampled).
 
 The token is read only from `BITWIDTH_BENCH_TOKEN` and is never printed or written.
 The server, not the runner, sets the hardware id, trust label and submitter.

@@ -64,6 +64,9 @@ def normalize_suite(doc: dict[str, Any]) -> dict[str, Any]:
         "models": models,
         "commands": [c.split() for c in doc["commands"]],
         "metrics": SUITE_METRICS,
+        "server": doc.get("server"),
+        "concurrency": doc.get("concurrency"),
+        "compatible_with": list(doc.get("compatible_with") or []),
         "manifest": doc,
     }
 
@@ -202,6 +205,7 @@ class PowerSampler:
         self.gpu_index = gpu_index
         self.interval_ms = interval_ms
         self.samples: list[tuple[float | None, float | None]] = []
+        self.times: list[float] = []
         self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
 
@@ -226,6 +230,11 @@ class PowerSampler:
         parts = [p.strip() for p in line.split(",")]
         if len(parts) >= 2:
             self.samples.append((_num(parts[0]), _num(parts[1])))
+            self.times.append(time.time())
+
+    def window(self, t0: float, t1: float) -> list[float | None]:
+        """Power samples (W) taken between t0 and t1 (time.time())."""
+        return [w for (w, _), t in zip(self.samples, self.times) if t0 <= t <= t1]
 
     def stop(self) -> None:
         if self._proc:
@@ -332,9 +341,95 @@ def perf_rows(raw_runs: list[list[dict[str, Any]]], suite: dict[str, Any]) -> li
     return [out[k] for k in want]
 
 
+# ---------------------------------------------------------------- llama-server (multi-stream)
+
+
+def find_llama_server(explicit: str | None = None) -> str:
+    exe = explicit or shutil.which("llama-server")
+    if not exe or not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        raise BenchFailure("llama-server not found. Build it from the same llama.cpp pin (v1.0.0) or pass --llama-server PATH. "
+                           "Use --skip-streams to run the llama-bench tests only.", 4)
+    return exe
+
+
+# Older builds: "version: 12359 (b1b770d9)". v1.0.0: "version: 1.0.0-dev (build 1, commit b1b770d)".
+_VERSION_LINE = re.compile(r"version:\s*(\d+)\s*\(([0-9a-f]{7,40})\)", re.I)
+_VERSION_LINE_V1 = re.compile(r"version:[^\n(]*\(\s*build\s+(\d+)\s*,\s*commit\s+([0-9a-f]{7,40})\s*\)", re.I)
+
+
+def server_build(exe: str, run: Callable[[list[str]], str] | None = None) -> dict[str, Any]:
+    """llama-server --version: 'version: <number> (<commit>)' or, from v1.0.0, 'version: 1.0.0 (build N, commit <hex>)' (stderr in some builds)."""
+    if run is None:
+        try:
+            p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30, check=False)
+            text = (p.stdout or "") + (p.stderr or "")
+        except (OSError, subprocess.TimeoutExpired):
+            text = ""
+    else:
+        text = run([exe, "--version"])
+    m = _VERSION_LINE.search(text or "") or _VERSION_LINE_V1.search(text or "")
+    return {"build_number": int(m.group(1)) if m else None, "build_commit": m.group(2).lower() if m else None}
+
+
+def server_argv(suite: dict[str, Any], model_file: str) -> list[str]:
+    cmd = (suite.get("server") or {}).get("command") or ""
+    return [model_file if a == "MODEL.gguf" else a for a in cmd.split()]
+
+
+def free_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class ServerProcess:
+    """llama-server on loopback only. Host and port never reach the record."""
+
+    def __init__(self, exe: str, argv: list[str], cwd: Path, env: dict[str, str]):
+        self.port = free_port()
+        self.argv = [exe, *argv[1:], "--host", "127.0.0.1", "--port", str(self.port)]
+        self.cwd, self.env = cwd, env
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._log = None
+
+    def start(self) -> "ServerProcess":
+        import tempfile
+        self._log = tempfile.TemporaryFile()
+        self.proc = subprocess.Popen(self.argv, cwd=str(self.cwd), env=self.env, stdout=self._log, stderr=subprocess.STDOUT)
+        return self
+
+    def alive(self) -> bool:
+        return bool(self.proc and self.proc.poll() is None)
+
+    def tail(self, n: int = 3) -> str:
+        if not self._log:
+            return ""
+        self._log.seek(0)
+        lines = self._log.read().decode(errors="ignore").strip().splitlines()[-n:]
+        return " | ".join(lines)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:  # pragma: no cover
+                self.proc.kill()
+        if self._log:
+            self._log.close()
+            self._log = None
+
+
+def concurrency_block(summary: dict[str, Any], *, method: str, server: dict[str, Any]) -> dict[str, Any]:
+    return {"method": method, "client": summary.get("client"), "prompt_mode": summary.get("prompt_mode"),
+            "server": server, "shape": summary.get("shape"), "levels": summary.get("levels")}
+
+
 def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list[list[dict[str, Any]]],
                  gpu: dict[str, Any] | None, host: dict[str, Any], power: dict | None, memory: dict | None,
-                 started: float, finished: float, description: str | None, redactor) -> dict[str, Any]:
+                 started: float, finished: float, description: str | None, redactor,
+                 concurrency: dict[str, Any] | None = None, http_load: list | None = None) -> dict[str, Any]:
     first = next((r for rows in raw_runs for r in rows), {})
     backend = str(first.get("backends") or "").split(",")[0].strip() or ("CUDA" if gpu else None)
     gpu_name = (gpu or {}).get("gpu") or str(first.get("gpu_info") or "").split(",")[0].strip() or None
@@ -379,6 +474,9 @@ def build_record(*, suite: dict[str, Any], model: dict[str, Any], raw_runs: list
         },
         "raw": {"llama_bench": raw_runs},
     }
+    if concurrency is not None:
+        rec["concurrency"] = concurrency
+        rec["raw"]["http_load"] = http_load or []
     pin = suite.get("llama_cpp_pin", {}).get("commit", "")
     notes = []
     if not is_pinned(commit, pin):
