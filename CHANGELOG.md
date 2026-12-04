@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 - unreleased
+## 0.2.0 - 2026-12-04
 
 - New suite `bitwidth-suite-v1`: the v0 llama-bench tests unchanged, plus 1, 2, 4, 8 and 10
   concurrent streams through `llama-server` (same llama.cpp pin). Records carry a new
