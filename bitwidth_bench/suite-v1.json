@@ -122,6 +122,60 @@
       "sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
       "size_bytes": 7121861440,
       "license": "Apache-2.0"
+    },
+    {
+      "id": "qwen3.6-35b-a3b-q4_k_m",
+      "repo": "lmstudio-community/Qwen3.6-35B-A3B-GGUF",
+      "hf_commit": "68a34855558af61cbef0324d31f411be8a506b08",
+      "file": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+      "sha256": "4ac6a06bce551257267f49ad2226f8671a22519ccc1a4dde9d5b433d1f2a410d",
+      "size_bytes": 21166757728,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "qwen3.8-27b-q4_k_m",
+      "repo": "lmstudio-community/Qwen3.8-27B-GGUF",
+      "hf_commit": "5a7da681f60570ab5b439a587e912d2e5eddb582",
+      "file": "Qwen3.8-27B-Q4_K_M.gguf",
+      "sha256": "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520",
+      "size_bytes": 16810714336,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "qwen3.8-27b-iq4_nl",
+      "repo": "unsloth/Qwen3.8-27B-GGUF",
+      "hf_commit": "f1bfb127c64f7072bdd2cad55f258b9c8b2910fe",
+      "file": "Qwen3.8-27B-IQ4_NL.gguf",
+      "sha256": "466c6714b0eca21c032690c801391a3c1e8f464ef01bbf420b70840027590c38",
+      "size_bytes": 16337628128,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "ornith-1.5-35b-a3b-q4_k_m",
+      "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+      "hf_commit": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+      "file": "Ornith-1.5-35B-Q4_K_M.gguf",
+      "sha256": "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f",
+      "size_bytes": 21713463040,
+      "license": "MIT"
+    },
+    {
+      "id": "gemma-4-12b-it-q8_0",
+      "repo": "lmstudio-community/gemma-4-12B-it-GGUF",
+      "hf_commit": "40b870babe39398ce917bbf4b4ff9b5a1f12710e",
+      "file": "gemma-4-12B-it-Q8_0.gguf",
+      "sha256": "2faa985631539ea4007adfdfd73565bf99ee3c31b22f7b9fa9508ca1db993603",
+      "size_bytes": 12669648544,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "gemma-4-26b-a4b-it-qat-q4_0",
+      "repo": "lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF",
+      "hf_commit": "0100791afcfc646ad7243c5443d53870e63f0976",
+      "file": "gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+      "sha256": "a586dac572e606b1f2ad0011f7465aa1dffdb0f6516c5b5809fab35857865389",
+      "size_bytes": 14439363264,
+      "license": "Apache-2.0"
     }
   ]
 }

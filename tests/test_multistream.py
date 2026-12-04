@@ -16,7 +16,7 @@ from bitwidth_bench import cli, core, ms_client
 
 FIX = Path(__file__).parent / "fixtures"
 RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
-SUITE_V1_SHA256 = "54e6faa4f2a7a40193372c84aad0233fe445df530964870e244a456b0c1a70f4"
+SUITE_V1_SHA256 = "d227aeaeac30e27db706792f1c613f195f894bb14c8f5aaf86972c2fe3d59f60"
 
 
 class FakeServer(BaseHTTPRequestHandler):
