@@ -288,6 +288,90 @@ class CliTests(unittest.TestCase):
         self.assertEqual(b, {"build_number": 1, "build_commit": "b1b770d"})
         self.assertEqual(core.server_build("x", run=lambda argv: "no version here"), {"build_number": None, "build_commit": None})
 
+    def _dump_shape(self, d, prompt_tokens, gen_tokens):
+        with fake_server() as url:
+            dump = ms_client.measure(ms_client.Endpoint(url), model=None, levels=[1, 2, 4, 8, 10],
+                                     **{**SMALL, "prompt_tokens": prompt_tokens, "gen_tokens": gen_tokens})
+        dump["server"] = {"build_commit": "b1b770d", "build_number": 12359}
+        p = Path(d) / f"http-{prompt_tokens}-{gen_tokens}.json"
+        p.write_text(json.dumps(dump))
+        return p
+
+    def _v1_from_raw(self, d, http, *extra):
+        out = Path(d) / "r.json"
+        code, _, err = self._run(["run", "--suite", "bitwidth-suite-v1", "--model", "qwen3.5-9b-q4_k_m", "--from-raw", *RAW,
+                                  "--from-raw-http", str(http), "--no-gpu-query", "--out", str(out), *extra])
+        return code, (json.loads(out.read_text()) if out.exists() else None), err
+
+    def test_shape_flag_defaults_to_suite(self):
+        a = cli.parser().parse_args(["run"])
+        self.assertEqual(a.shape, "suite")
+        self.assertEqual(cli.parser().parse_args(["serve-bench", "--base-url", "http://127.0.0.1:1", "--runtime", "vLLM"]).shape, "suite")
+        conc = {"prompt_tokens": 512, "gen_tokens": 256}
+        self.assertEqual(cli.apply_shape(conc, "suite"), (conc, False))
+        self.assertEqual(cli.apply_shape(conc, "sparkrun"), ({"prompt_tokens": 2048, "gen_tokens": 128}, True))
+        self.assertEqual(conc, {"prompt_tokens": 512, "gen_tokens": 256})
+        argv = "llama-server -m m.gguf --parallel 10 --kv-unified --kv-unified-per-slot 1024".split()
+        self.assertEqual(cli.server_argv_for_shape(argv, False), argv)
+        self.assertIn("--kv-unified-per-slot 2560", " ".join(cli.server_argv_for_shape(argv, True)))
+
+    def test_official_shape_record_is_not_labeled_non_suite(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, doc, err = self._v1_from_raw(d, self._dump_shape(d, 512, 256))
+            self.assertEqual(code, 0, err)
+        rec = doc["results"][0]
+        self.assertNotIn("kind", rec["community"])
+        self.assertEqual(rec["concurrency"]["shape"]["prompt_tokens"], 512)
+
+    def test_sparkrun_shape_record_is_labeled_non_suite_and_submit_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, doc, err = self._v1_from_raw(d, self._dump_shape(d, 2048, 128), "--shape", "sparkrun")
+            self.assertEqual(code, 0, err)
+            rec = doc["results"][0]
+            self.assertEqual(rec["community"]["kind"], "non-suite")
+            self.assertIn("Non-suite", rec["community"]["description"])
+            self.assertEqual(rec["concurrency"]["shape"]["prompt_tokens"], 2048)
+            self.assertEqual(rec["concurrency"]["shape"]["gen_tokens"], 128)
+            self.assertIn("--kv-unified-per-slot 2560", rec["concurrency"]["server"]["command"])
+            self.assertIn("Non-suite (sparkrun-style shape)", err)
+            out = Path(d) / "r.json"
+            os.environ["BITWIDTH_BENCH_TOKEN"] = "x"
+            try:
+                code, _, err = self._run(["submit", str(out)])
+            finally:
+                del os.environ["BITWIDTH_BENCH_TOKEN"]
+            self.assertNotEqual(code, 0)
+            self.assertIn("labeled non-suite", err)
+
+    def test_sparkrun_dump_without_flag_is_still_non_suite(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, doc, err = self._v1_from_raw(d, self._dump_shape(d, 2048, 128))
+            self.assertEqual(code, 0, err)
+        self.assertEqual(doc["results"][0]["community"]["kind"], "non-suite")
+
+    def test_shape_flag_must_match_saved_dump(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, _, err = self._v1_from_raw(d, self._dump_shape(d, 512, 256), "--shape", "sparkrun")
+        self.assertNotEqual(code, 0)
+        self.assertIn("pass the matching --shape", err)
+
+    def test_shape_on_v0_suite_is_refused(self):
+        code, _, err = self._run(["run", "--suite", "bitwidth-suite-v0", "--shape", "sparkrun", "--model", "qwen3.5-9b-q4_k_m",
+                                  "--from-raw", *RAW, "--no-gpu-query"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("--shape sparkrun needs", err)
+
+    def test_serve_bench_sparkrun_shape_note(self):
+        with fake_server() as url, tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "lab.json"
+            with mock.patch.object(cli, "_measure_kwargs", lambda conc, levels: dict(levels=levels, **SMALL)):
+                code, _, err = self._run(["serve-bench", "--base-url", url, "--served-model", "m", "--runtime", "vLLM",
+                                          "--shape", "sparkrun", "--no-gpu-query", "--out", str(out)])
+            self.assertEqual(code, 0, err)
+            rec = json.loads(out.read_text())
+        self.assertEqual(rec["community"]["kind"], "serve-bench")
+        self.assertIn("2048-token prompts and 128 generated tokens", rec["community"]["description"])
+
     def test_power_window(self):
         s = core.PowerSampler()
         s.feed("100, 5")

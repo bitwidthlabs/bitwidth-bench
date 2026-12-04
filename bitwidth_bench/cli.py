@@ -82,6 +82,57 @@ def _measure_kwargs(conc: dict[str, Any], levels: list[int]) -> dict[str, Any]:
                 idle_s=float(conc.get("idle_s", 2)), round_timeout_s=float(conc.get("round_timeout_s", 600)))
 
 
+# Request shapes for the multi-stream test. "suite" is the official bitwidth-suite-v1 shape from the
+# manifest (512-token prompts, 256 generated tokens). "sparkrun" is an optional, non-default shape that
+# matches the sparkrun / llama-benchy example (pp 2048, tg 128). Its results are labeled non-suite.
+SHAPES: dict[str, dict[str, int] | None] = {"suite": None, "sparkrun": {"prompt_tokens": 2048, "gen_tokens": 128}}
+# 2048 prompt + 128 generated tokens do not fit the suite's 1024-token slot, so the sparkrun shape
+# raises the per-slot context limit of the llama-server the runner starts.
+SPARKRUN_KV_PER_SLOT = 2560
+NON_SUITE_KIND = "non-suite"
+NON_SUITE_NOTE = ("Non-suite multi-stream run: 2048-token prompts and 128 generated tokens, "
+                  "not the bitwidth-suite-v1 shape (512 and 256). Not an official suite-v1 result.")
+
+
+def apply_shape(conc: dict[str, Any], shape: str | None) -> tuple[dict[str, Any], bool]:
+    alt = SHAPES.get(shape or "suite")
+    if alt is None:
+        return conc, False
+    return {**conc, **alt}, True
+
+
+def server_argv_for_shape(argv: list[str], alt: bool) -> list[str]:
+    argv = list(argv)
+    if alt and "--kv-unified-per-slot" in argv:
+        i = argv.index("--kv-unified-per-slot")
+        if i + 1 < len(argv):
+            argv[i + 1] = str(max(int(argv[i + 1]), SPARKRUN_KV_PER_SLOT))
+    return argv
+
+
+def check_dump_shape(dump: dict[str, Any], conc: dict[str, Any], shape: str | None) -> None:
+    if (shape or "suite") == "suite":
+        return  # the record is labeled from the shape that was actually measured
+    sh = dump.get("shape") or {}
+    for k in ("prompt_tokens", "gen_tokens"):
+        if sh.get(k) is not None and int(sh[k]) != int(conc[k]):
+            raise BenchFailure(f"the --from-raw-http file was measured with {k}={sh[k]}, but this run asks for {conc[k]}; "
+                               "pass the matching --shape", 2)
+
+
+def shape_differs(block: dict[str, Any] | None, manifest: dict[str, Any] | None) -> bool:
+    if not block or not manifest:
+        return False
+    sh = block.get("shape") or {}
+    return any(sh.get(k) is not None and int(sh[k]) != int(manifest[k]) for k in ("prompt_tokens", "gen_tokens"))
+
+
+def mark_non_suite(rec: dict[str, Any]) -> None:
+    c = rec.setdefault("community", {})
+    c["kind"] = NON_SUITE_KIND
+    c["description"] = (NON_SUITE_NOTE + " " + c["description"]) if c.get("description") else NON_SUITE_NOTE
+
+
 def _log(msg: str) -> None:
     print("  " + msg, file=sys.stderr)
 
@@ -89,6 +140,9 @@ def _log(msg: str) -> None:
 def cmd_run(a: argparse.Namespace) -> int:
     suite = load_suite(a.suite)
     conc = suite.get("concurrency") if not a.skip_streams else None
+    if getattr(a, "shape", "suite") != "suite" and not conc:
+        raise BenchFailure("--shape sparkrun needs a suite with multi-stream tests (bitwidth-suite-v1) and no --skip-streams", 2)
+    conc, alt_shape = apply_shape(conc, getattr(a, "shape", "suite")) if conc else (None, False)
     levels = parse_streams(a.streams, conc) if conc else []
     if a.from_raw_http and not conc:
         raise BenchFailure("--from-raw-http needs a suite with multi-stream tests (bitwidth-suite-v1) and no --skip-streams", 2)
@@ -138,7 +192,8 @@ def cmd_run(a: argparse.Namespace) -> int:
             if plan_only:
                 plan.extend((key, argv) for argv in suite_commands(suite, model["file"]))
                 if conc:
-                    plan.append((key, ["llama-server", *server_argv(suite, model["file"])[1:], "--host", "127.0.0.1", "--port", "<free>"]))
+                    plan.append((key, ["llama-server", *server_argv_for_shape(server_argv(suite, model["file"]), alt_shape)[1:],
+                                       "--host", "127.0.0.1", "--port", "<free>"]))
                 continue
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = str(a.gpu_index)  # v0 is single GPU
@@ -153,12 +208,14 @@ def cmd_run(a: argparse.Namespace) -> int:
             power, memory = sampler.summary((gpu or {}).get("power_limit_w"), (gpu or {}).get("vram_total_mib"))
         concurrency = http_load = None
         if conc:
+            srv_argv = server_argv_for_shape(server_argv(suite, model["file"]), alt_shape)
             if from_raw:
                 dump = json.loads(Path(a.from_raw_http).read_text())
+                check_dump_shape(dump, conc, getattr(a, "shape", "suite"))
                 srv = dump.get("server") or {}
             else:
                 srv = server_build(srv_exe)
-                proc = ServerProcess(srv_exe, server_argv(suite, model["file"]), model_dir, env).start()
+                proc = ServerProcess(srv_exe, srv_argv, model_dir, env).start()
                 sampler = PowerSampler(a.gpu_index).start()
                 try:
                     print("starting llama-server (" + str(max(levels)) + " slots, loopback only)...", file=sys.stderr)
@@ -178,7 +235,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             pin = suite["llama_cpp_pin"]["commit"]
             server_info = {"name": "llama-server", "build_commit": srv.get("build_commit"), "build_number": srv.get("build_number"),
                            "pinned": is_pinned(srv.get("build_commit"), pin),
-                           "command": " ".join(server_argv(suite, model["file"]))}
+                           "command": " ".join(srv_argv)}
             if not server_info["pinned"]:
                 notes.append(f"llama-server build {srv.get('build_commit')} is not the suite pin {suite['llama_cpp_pin']['tag']}.")
             concurrency = concurrency_block(summary, method="openai-completions-stream", server=server_info)
@@ -195,6 +252,9 @@ def cmd_run(a: argparse.Namespace) -> int:
         if a.skip_streams and suite.get("compatible_with"):
             # Same llama-bench tests as the compatible suite: say so instead of claiming v1.
             built["record"]["community"]["suite_version"] = suite["compatible_with"][0]
+        if alt_shape or shape_differs(concurrency, suite.get("concurrency")):
+            mark_non_suite(built["record"])
+            notes.append(NON_SUITE_NOTE)
         results.append(built["record"])
         notes.extend(built["notes"])
 
@@ -204,6 +264,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         print("llama-bench was not executed: no model was loaded, and nothing was downloaded, written or sent.")
         if conc:
             c = conc
+            if alt_shape:
+                print("non-suite shape: sparkrun-style (2048-token prompts, 128 generated tokens). " + NON_SUITE_NOTE)
             print(f"multi-stream plan: streams {','.join(map(str, levels))}, {c['rounds']} rounds each, "
                   f"{c['prompt_tokens']}-token prompts, {c['gen_tokens']} generated tokens (ignore_eos, temperature 0), "
                   f"TTFT topped up to {c['ttft_min_samples']} samples; llama-server was not started.")
@@ -221,8 +283,12 @@ def cmd_run(a: argparse.Namespace) -> int:
         print(text)
     if a.out and not a.dry_run:
         Path(a.out).write_text(text + "\n")
-        print(f"wrote {a.out} ({len(results)} result{'s' if len(results) != 1 else ''}). Review it, then: bitwidth-bench submit {a.out}",
-              file=sys.stderr)
+        if alt_shape:
+            print(f"wrote {a.out} ({len(results)} result{'s' if len(results) != 1 else ''}). Non-suite (sparkrun-style shape): "
+                  "it cannot be submitted as a suite result.", file=sys.stderr)
+        else:
+            print(f"wrote {a.out} ({len(results)} result{'s' if len(results) != 1 else ''}). Review it, then: bitwidth-bench submit {a.out}",
+                  file=sys.stderr)
     return 0
 
 
@@ -232,16 +298,19 @@ def cmd_serve_bench(a: argparse.Namespace) -> int:
     conc = suite.get("concurrency")
     if not conc:
         raise BenchFailure(f"{a.suite} has no multi-stream tests; use bitwidth-suite-v1", 2)
+    conc, alt_shape = apply_shape(conc, getattr(a, "shape", "suite"))
     levels = parse_streams(a.streams, conc)
     ep = ms_client.Endpoint(a.base_url, allow_remote=a.allow_remote)
     redactor = Redactor(paths=[str(Path.cwd())])
     kw = _measure_kwargs(conc, levels)
     if a.dry_run:
         print(f"dry run: would send {kw['rounds']} rounds at streams {','.join(map(str, levels))} to the server "
-              f"({kw['prompt_tokens']}-token prompts, {kw['gen_tokens']} generated tokens). Nothing was sent.")
+              f"({kw['prompt_tokens']}-token prompts, {kw['gen_tokens']} generated tokens"
+              + (", sparkrun-style non-suite shape" if alt_shape else "") + "). Nothing was sent.")
         return 0
     if a.from_raw_http:
         dump = json.loads(Path(a.from_raw_http).read_text())
+        check_dump_shape(dump, conc, getattr(a, "shape", "suite"))
     else:
         ms_client.wait_healthy(ep, 30)
         local = ep.host in ("127.0.0.1", "localhost", "::1")
@@ -274,6 +343,8 @@ def cmd_serve_bench(a: argparse.Namespace) -> int:
                       "model_key": None, "description": redactor.text(a.description) if a.description else None},
         "raw": {"http_load": ms_client.raw_for_record(dump)},
     }
+    if alt_shape and not rec["community"].get("description"):
+        rec["community"]["description"] = NON_SUITE_NOTE
     clean = redactor.deep(rec)
     text = json.dumps(clean, indent=2)
     if a.out:
@@ -351,8 +422,12 @@ def cmd_submit(a: argparse.Namespace) -> int:
     if not token:
         raise BenchFailure("set BITWIDTH_BENCH_TOKEN (create one on your bitwidth.ai account page)", 2)
     for rec in results:
-        if (rec.get("community") or {}).get("kind") == "serve-bench":
+        kind = (rec.get("community") or {}).get("kind")
+        if kind == "serve-bench":
             raise BenchFailure("serve-bench files are Bitwidth Labs packets, not suite results; they cannot be submitted", 2)
+        if kind == NON_SUITE_KIND:
+            raise BenchFailure("this file is labeled non-suite (sparkrun-style shape, 2048-token prompts and 128 generated tokens); "
+                               "it cannot be submitted as a suite result", 2)
     failed = 0
     for rec in results:
         status, payload = post_json(url, token, rec)
@@ -384,6 +459,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--from-raw", nargs="+", metavar="JSON", help="build from saved llama-bench -o json outputs instead of running")
     r.add_argument("--no-gpu-query", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--streams", help="multi-stream levels to run (default: all of 1,2,4,8,10; must include 1)")
+    r.add_argument("--shape", choices=sorted(SHAPES), default="suite",
+                   help="multi-stream request shape: suite (default; 512-token prompts, 256 generated tokens) or "
+                        "sparkrun (optional, non-suite; 2048 and 128)")
     r.add_argument("--skip-streams", action="store_true", help="run the llama-bench tests only (a suite-v0 record)")
     r.add_argument("--llama-server", help="path to llama-server from the same llama.cpp pin (default: PATH)")
     r.add_argument("--server-timeout", type=int, default=900, help="seconds to wait for llama-server to load the model")
@@ -406,6 +484,8 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--gpu-index", type=int, default=0)
     b.add_argument("--suite", default="bitwidth-suite-v1")
     b.add_argument("--streams")
+    b.add_argument("--shape", choices=sorted(SHAPES), default="suite",
+                   help="request shape: suite (default; 512-token prompts, 256 generated tokens) or sparkrun (2048 and 128)")
     b.add_argument("--allow-remote", action="store_true", help="allow a non-loopback --base-url (no power sampling then)")
     b.add_argument("--description")
     b.add_argument("--out")
