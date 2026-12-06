@@ -83,8 +83,10 @@ re-importing the same bundle updates one row instead of creating duplicates.
 - **`served_context`** — Wes's rule: a `sparkmodelbench` row must record ≥ **262,144**, or
   `validate_row()` rejects it. `spark-run` refuses to *start* a real run below that (exit 2);
   `--dry-run` prints the plan. Note that RigMark checks `depth + 8` (prefill) and
-  `depth + 2048` (needles) against the limit, so serving at exactly 262,144 silently skips the
-  256K depths — `recommended_context()` returns **264,192** for a full-protocol run.
+  `depth + 2048` (their needles `max_tokens`) against the limit, so serving at exactly 262,144
+  silently skips the 256K prefill depth — `recommended_context()` returns **262,152** for a
+  full-protocol run of *their* depths. Our extension depths need more headroom again: the 256K
+  needle depth needs ≥ 264,192 and `long_decode` at 256K needs ≥ 262,272.
 - **`max_num_seqs`** — recorded beside the served context on every row. Missing →
   `max_num_seqs_unknown`, and the row is not usable for scheduling comparisons.
 

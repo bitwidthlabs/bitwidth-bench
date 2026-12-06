@@ -32,10 +32,11 @@ bitwidth-bench lb-validate runs/qwen-256k.row.json
   (`--channel`, `--submitter`, `--submitter-contact`, `--submitter-url`).
 - **Context rule:** a real run refuses to start below 262,144 served context, and a row below it
   fails validation. Any depth above the served max is recorded as `unsupported` with a reason.
-  Serve at **264,192** or more if the whole published protocol must actually run: RigMark checks
-  `depth + 8` for prefill and `depth + 2048` for needles against the limit, so 262,144 silently
-  skips the 256K depths. `--dry-run` prints the pin, the plan and the exact command, and sends
-  nothing.
+  Serve at **262,152** or more if all of *their* published depths must actually run: RigMark
+  checks `depth + 8` for prefill and `depth + 2048` for needles against the limit, so exactly
+  262,144 silently skips the 256K prefill depth. Our 256K extension depths need more headroom
+  again (≥ 264,192 for needles at 256K, ≥ 262,272 for `long_decode` at 256K). `--dry-run` prints
+  the pin, the plan and the exact command, and sends nothing.
 - Lanes: `decode,prefill,c4,quality,needles,fidelity` by default; name `concurrency` for
   RigMark's 1/2/4/8 sweep. `--long-decode` adds our lane (decode tok/s and TTFT at
   128K/256K/512K/1M) — Bitwidth's, flagged as an extension, as are prefill 512K/1M and needles
