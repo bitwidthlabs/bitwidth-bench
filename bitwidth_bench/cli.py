@@ -402,7 +402,7 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
         print(f"\ndry run: nothing was sent and no directory was created. Served context {served}; "
               f"minimum for a real run is {spark.MIN_SERVED_CONTEXT}.", file=sys.stderr)
         return 0
-    spark.enforce_context_rule(served, dry_run=False)
+    spark.enforce_context_rule(served, dry_run=False, prot=prot)
     res = spark.run_spark(base_url=a.base_url, model=a.model, metadata=Path(a.metadata), out=Path(a.out_dir),
                           lanes=lanes, comparison_id=a.comparison_id, effort=a.effort, portable=a.portable,
                           trial=a.trial, timeout=a.timeout, vendor=a.vendor, log=_log)
@@ -414,6 +414,25 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
         _log("bitwidth long_decode lane (ours, not SparkModelBench)...")
         long_decode = spark.run_long_decode(a.base_url, a.model, served, allow_remote=a.allow_remote,
                                             rounds=a.long_decode_rounds, log=_log)
+    if getattr(a, "extended_depths", False):
+        _log("bitwidth extended depths (512K/1M prefill + needles, ours, not in their protocol)...")
+        ext_pre = spark.measure_extended_prefill(a.base_url, a.model, served, log=_log)
+        ext_nd = spark.measure_extended_needles(a.base_url, a.model, served, log=_log)
+        # Merge the measured extension depths into the result.json so ingest sees them.
+        rp = Path(a.out_dir) / "result.json"
+        doc = json.loads(rp.read_text())
+        lanes = doc.setdefault("lanes", {})
+        pre = lanes.setdefault("prefill", {})
+        for d, r in ext_pre.items():
+            pre[d] = r
+        nd = lanes.setdefault("needles", {})
+        if isinstance(nd, dict) and "depths" in nd:
+            for d, r in (ext_nd.get("depths") or {}).items():
+                nd["depths"][d] = r
+        else:
+            lanes["needles"] = ext_nd
+        rp.write_text(json.dumps(doc, indent=2) + "\n")
+        _log(f"extended depths merged into result.json: prefill {list(ext_pre)}, needles {list((ext_nd.get('depths') or {}))}")
     row = spark.ingest(Path(a.out_dir), served_context=served, max_num_seqs=a.max_num_seqs,
                        long_decode=long_decode, plan=plan, notes=a.description,
                        submitter={"name": "bitwidth-lab", "kind": "lab"}, channel="lab")
@@ -433,7 +452,7 @@ def cmd_spark_ingest(a: argparse.Namespace) -> int:
     """Ingest a SparkModelBench run directory (ours, or an outside submission) into a row."""
     from . import spark
 
-    spark.check_pin(a.vendor)  # refuse to label a row when our pin is not the checked-out one
+    spark.check_pin(a.vendor, require_clean=True)  # refuse to label a row when our pin is not the clean, checked-out one
     if a.channel != "lab" and not a.submitter:
         raise BenchFailure(f"--submitter is required for channel {a.channel!r}: every outside row must name who "
                            "stands behind it", 2)
@@ -657,6 +676,8 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--effort", choices=["low", "medium", "xhigh", "default"], default="low")
     k.add_argument("--portable", action="store_true", help="chat-only endpoint: skip exact prefill, standard C4 fields")
     k.add_argument("--long-decode", action="store_true", help="also run the Bitwidth long-context decode lane")
+    k.add_argument("--extended-depths", action="store_true",
+                   help="also measure the Bitwidth 512K/1M prefill and needles extension depths (B2)")
     k.add_argument("--long-decode-rounds", type=int, default=3)
     k.add_argument("--allow-remote", action="store_true", help="allow a non-loopback base URL for our own lanes")
     k.add_argument("--timeout", type=int, default=5400, help="seconds for the whole harness run")

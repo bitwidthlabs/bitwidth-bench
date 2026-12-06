@@ -166,6 +166,15 @@ def _needle_depths(prot: dict[str, Any] | None) -> dict[int, int]:
     return dict(BASE_NEEDLE_DEPTHS)
 
 
+def _depth_supported(depth: int, ctx: int | None, reserve: int) -> tuple[str, str | None]:
+    """Whether a depth can be measured at the given context limit (their own gate)."""
+    if ctx is None:
+        return "unsupported", "served context unknown; refusing to run this depth"
+    if depth + reserve > ctx:
+        return "unsupported", f"depth {depth} + reserve {reserve} exceeds context limit {ctx}"
+    return "planned", None
+
+
 def build_plan(served_context: int | None, *, lanes: tuple[str, ...] = DEFAULT_LANES,
                long_decode_tokens: int = LONG_DECODE_TOKENS,
                prot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -233,18 +242,26 @@ def recommended_context(prot: dict[str, Any] | None = None) -> int:
     return max(max(pre) + PREFILL_RESERVE, max(nd) + reserve_nd, MIN_SERVED_CONTEXT)
 
 
-def enforce_context_rule(served_context: int | None, *, dry_run: bool = False) -> None:
-    """Wes's rule: no real run below 262,144 served context. A dry run may proceed."""
+def enforce_context_rule(served_context: int | None, *, dry_run: bool = False,
+                         prot: dict[str, Any] | None = None) -> None:
+    """Wes's rule: no real run below the recommended context. A dry run may proceed.
+
+    The gate is recommended_context() (= 262,152 for protocol v2), not MIN_SERVED_CONTEXT
+    (262,144): RigMark checks depth + 8 for prefill and depth + max_tokens for needles, so
+    a server at exactly 262,144 silently drops the 256K prefill and 256K needles depths.
+    """
     if dry_run:
         return
+    rec = recommended_context(prot)
     if served_context is None:
         raise BenchFailure("--served-context is required: the leaderboard records the served context of every run "
-                           "and refuses a real run below 262,144", 2)
-    if served_context < MIN_SERVED_CONTEXT:
+                           f"and refuses a real run below {rec}", 2)
+    if served_context < rec:
         raise BenchFailure(
-            f"served context {served_context} is below the required minimum {MIN_SERVED_CONTEXT}. "
-            "Refusing to start a real run: prefill and 2-hop needles would be silently skipped. "
-            "Re-serve the model at >= 262,144 (e.g. --ctx-size 262144 / --max-model-len 262144), "
+            f"served context {served_context} is below the required minimum {rec}. "
+            "Refusing to start a real run: the 256K prefill and 256K needles depths would be "
+            "silently skipped (RigMark checks depth + reserve against the context limit). "
+            f"Re-serve the model at >= {rec} (e.g. --ctx-size {rec} / --max-model-len {rec}), "
             "or use --dry-run to see the plan.", 2)
 
 
@@ -274,6 +291,12 @@ def run_spark(*, base_url: str, model: str, metadata: Path, out: Path, lanes: tu
     for lane in lanes:
         if lane not in LANES:
             raise BenchFailure(f"unknown SparkModelBench lane {lane!r}; choose from {', '.join(LANES)}", 2)
+    if "quality" in lanes:
+        _qbin = Path(vendor or VENDOR_DIR) / "upstream" / "rigmark-quality" / "rigmark"
+        if not _qbin.is_file() or not os.access(_qbin, os.X_OK):
+            raise BenchFailure(
+                f"quality lane requires the rigmark-quality binary at {_qbin}, which is missing or not "
+                "executable. Run: git -C vendor/sparkmodelbench submodule update --init --recursive", 4)
     out = Path(out)
     if out.exists():
         raise BenchFailure(f"{out} already exists; SparkModelBench writes one directory per run", 2)
@@ -421,6 +444,13 @@ def _flatten_concurrency(raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _int_or_none(v: Any) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
                         *, max_num_seqs: int | None = None) -> list[str]:
     """Flags about *how* this was measured. Deliberately separate from the suite version,
@@ -449,8 +479,17 @@ def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
     if "concurrency" not in lanes:
         flags.append("concurrency_not_run")
     pl = (plan or {}).get("lanes", {})
-    ext = [d for d, r in (pl.get("prefill", {}).get("depths") or {}).items() if r.get("extension")]
-    if ext:
+    # bitwidth_extended_depths is derived from the MEASURED DATA, not the plan: a bundle
+    # that only ran their protocol depths must not carry the flag. Their raw rows carry no
+    # status, so "measured" means: not a skip, and outside their protocol depths.
+    meas = doc.get("lanes") or {}
+    ext_pre = [d for d, r in (meas.get("prefill") or {}).items()
+               if isinstance(r, dict) and "skip" not in r
+               and _int_or_none(d) is not None and _int_or_none(d) not in BASE_PREFILL_DEPTHS]
+    ext_nd = [d for d, r in ((meas.get("needles") or {}).get("depths") or {}).items()
+              if isinstance(r, dict) and "skip" not in r
+              and _int_or_none(d) is not None and _int_or_none(d) not in BASE_NEEDLE_DEPTHS]
+    if ext_pre or ext_nd:
         flags.append("bitwidth_extended_depths")
     if pl.get("long_decode"):
         flags.append("bitwidth_long_decode_lane")
@@ -470,11 +509,16 @@ def _clean_submitter(sub: dict[str, Any] | None, red: Redactor) -> dict[str, Any
     out = dict(red.deep({k: v for k, v in sub.items() if k != "source_url"}))
     url = sub.get("source_url")
     if url:
+        import ipaddress
         parsed = urllib.parse.urlsplit(str(url))
         host = (parsed.hostname or "").lower()
-        private = (not host or host == "localhost" or host.endswith(".local") or host.endswith(".internal")
-                   or host.startswith("127.") or host.startswith("10.") or host.startswith("192.168.")
-                   or any(host.startswith(f"172.{n}.") for n in range(16, 32)) or host.startswith("::"))
+        private = not host or host in ("localhost",) or host.endswith(".local") or host.endswith(".internal")
+        if not private:
+            try:
+                ip = ipaddress.ip_address(host)
+                private = ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+            except ValueError:
+                pass  # not an IP literal; hostname check above is sufficient
         if parsed.scheme != "https" or parsed.username or parsed.password or private:
             raise BenchFailure("provenance.submitter.source_url must be a public https URL with no credentials "
                                f"(host {host or url!r} is not acceptable); describe the source in --description instead", 2)
@@ -502,6 +546,17 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
     card = d / "CARD.md"
     sums = verify_sums(d)
     app = doc.get("appliance") or {}
+    # B4: the bundle's own context_limit is the trusted value. The CLI flag may only
+    # lower it (e.g. the operator knows the effective limit is smaller), never raise it.
+    bundle_ctx = app.get("context_limit")
+    if bundle_ctx is not None and (not isinstance(bundle_ctx, int) or bundle_ctx < 1):
+        raise BenchFailure(
+            f"bundle appliance.context_limit is {bundle_ctx!r}; it must be a positive integer "
+            "or absent. The served context is trusted from the bundle, not from an unchecked CLI flag.", 2)
+    if served_context is not None and bundle_ctx is not None and served_context > bundle_ctx:
+        raise BenchFailure(
+            f"--served-context {served_context} exceeds the bundle's declared context_limit {bundle_ctx}. "
+            "The bundle is the trusted source; re-run with a context limit that matches the server.", 2)
     # Their result.json can carry the operator's paths, host names and emails (the appliance
     # metadata is free text, and so are lane error strings). A row is a publishable artifact,
     # so everything except the file fingerprints we compute ourselves goes through the
@@ -576,6 +631,92 @@ def row_id(row: dict[str, Any]) -> str:
                     str((md.get("harness") or {}).get("upstream_sha")), str(md.get("trial")),
                     str((row.get("raw") or {}).get("result_json_sha256"))[:16]])
     return "lb-" + hashlib.sha256(src.encode()).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- extended depths (B2)
+# The 512K/1M prefill and needles depths are Bitwidth extensions. They are measured with
+# the same bench functions their run.py uses, so the numbers are produced by the pinned
+# harness code, not hand-written. Depths above the context limit are recorded unsupported.
+
+
+def measure_extended_prefill(base_url: str, model: str, context_limit: int | None, *,
+                             depths: tuple[int, ...] = EXT_PREFILL_DEPTHS,
+                             pairs: int = 3, comparison_id: str = "bitwidth-extended",
+                             log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Measure prefill at Bitwidth extension depths using their bench.run_prefill.
+
+    Returns the same shape as their run.py prefill lane: {depth: {cold|warm_replay: {...}}}.
+    Depths above context_limit are recorded unsupported with a reason.
+    """
+    from . import ms_client  # noqa: F401  (ensures the module is importable)
+    import sys as _sys
+    _sys.path.insert(0, str(Path(VENDOR_DIR) / "upstream" / "rigmark"))
+    import bench as _bench  # type: ignore[import-untyped]
+
+    write = log or (lambda m: None)
+    base = _bench.validate_base_url(base_url)
+    client = _bench.Client(base, os.getenv("OPENAI_API_KEY", ""), 1800)
+    prompts, _ = _bench.load_prompts(Path(VENDOR_DIR) / "upstream" / "rigmark" / "prompts.json")
+    out: dict[str, Any] = {}
+    for depth in depths:
+        st, why = _depth_supported(int(depth), context_limit, PREFILL_RESERVE)
+        if st != "planned":
+            out[str(depth)] = {"skip": why}
+            write(f"extended_prefill/{depth}: unsupported — {why}")
+            continue
+        try:
+            record = _bench.run_prefill(client, model, prompts, [int(depth)], pairs, comparison_id)[str(depth)]
+            out[str(depth)] = {k: {"ttft_s": v["ttft_seconds"]["median"],
+                                   "tokens_s": v["effective_prefill_tokens_per_second"]["median"],
+                                   "cached_tokens": [r["cached_prompt_tokens"] for r in v["runs"]]}
+                               for k, v in record.items()}
+            write(f"extended_prefill/{depth}: measured")
+        except (RuntimeError, ValueError, KeyError, OSError) as exc:
+            out[str(depth)] = {"skip": f"measurement error: {str(exc)[:200]}"}
+            write(f"extended_prefill/{depth}: error — {str(exc)[:100]}")
+    return out
+
+
+def measure_extended_needles(base_url: str, model: str, context_limit: int | None, *,
+                             depths: dict[int, int] | None = None,
+                             effort: str = "low",
+                             log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Measure needles at Bitwidth extension depths using their needles.run_needles.
+
+    Returns the same shape as their run.py needles lane: {passed, total, pass_rate, wall_s, depths}.
+    Depths above context_limit are recorded unsupported with a reason.
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(Path(VENDOR_DIR)))
+    import needles as _needles  # type: ignore[import-untyped]
+
+    write = log or (lambda m: None)
+    ext_depths = depths or EXT_NEEDLE_DEPTHS
+    prot = protocol()
+    nd_settings = prot.get("needles", {})
+    max_tokens = int(nd_settings.get("max_tokens", 2048))
+
+    # Build a settings dict with only the extension depths we want to measure.
+    ext_specs = [{"depth": d, "rows": r} for d, r in sorted(ext_depths.items())]
+    ext_settings = {**nd_settings, "depths": ext_specs}
+
+    try:
+        summary, _raw = _needles.run_needles(
+            base_url, model, os.getenv("OPENAI_API_KEY", ""),
+            context_limit, effort, ext_settings)
+        write(f"extended_needles: measured {summary.get('passed')}/{summary.get('total')}")
+        return summary
+    except (RuntimeError, ValueError, KeyError, OSError) as exc:
+        # If the whole run fails, record each depth as unsupported.
+        out: dict[str, Any] = {"passed": 0, "total": 0, "pass_rate": None, "wall_s": 0.0, "depths": {}}
+        for d in ext_depths:
+            st, why = _depth_supported(int(d), context_limit, max_tokens)
+            if st != "planned":
+                out["depths"][str(d)] = {"skip": why}
+            else:
+                out["depths"][str(d)] = {"skip": f"measurement error: {str(exc)[:200]}"}
+        write(f"extended_needles: all depths unsupported — {str(exc)[:100]}")
+        return out
 
 
 # ---------------------------------------------------------------- long-context decode
@@ -713,8 +854,12 @@ def validate_row(row: dict[str, Any]) -> list[str]:
     ctx = serv.get("served_context")
     if ctx is not None and (not _num(ctx) or ctx < 1):
         errs.append("metadata.serving.served_context must be a positive integer")
-    if row.get("kind") == "sparkmodelbench" and _num(ctx) and ctx < MIN_SERVED_CONTEXT:
-        errs.append(f"metadata.serving.served_context {ctx} is below the required minimum {MIN_SERVED_CONTEXT}")
+    if row.get("kind") == "sparkmodelbench" and ctx is None:
+        errs.append("metadata.serving.served_context is required for a sparkmodelbench row "
+                    "(the bundle's context_limit is the trusted value; null is not acceptable)")
+    if row.get("kind") == "sparkmodelbench" and _num(ctx) and ctx < recommended_context():
+        errs.append(f"metadata.serving.served_context {ctx} is below the required minimum "
+                    f"{recommended_context()} (recommended_context: RigMark checks depth + reserve)")
     if serv.get("max_num_seqs") is not None and not _num(serv["max_num_seqs"]):
         errs.append("metadata.serving.max_num_seqs must be a number when recorded")
 

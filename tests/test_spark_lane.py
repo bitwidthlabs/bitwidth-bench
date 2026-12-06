@@ -96,11 +96,15 @@ def test_protocol_is_read_not_copied():
 # ---------------------------------------------------------------- context rule + plan
 
 
-def test_real_run_refuses_context_below_262144():
-    for bad in (None, 0, 131_072, 262_143):
+def test_real_run_refuses_context_below_recommended():
+    # B2: the gate is recommended_context() = 262,152 (RigMark checks depth + 8),
+    # so a server at exactly 262,144 no longer silently drops the 256K depths.
+    for bad in (None, 0, 131_072, 262_143, 262_151):
         with pytest.raises(BenchFailure) as e:
             spark.enforce_context_rule(bad)
-        assert "262144" in str(e.value) or "262,144" in str(e.value)
+        assert "262152" in str(e.value) or "262,152" in str(e.value)
+    # exactly 262,152 is allowed
+    spark.enforce_context_rule(262_152)
 
 
 def test_dry_run_may_proceed_without_context():
@@ -187,7 +191,7 @@ def test_ingest_produces_a_valid_row(tmp_path):
 def test_ingest_maps_skips_to_unsupported_with_reason(tmp_path):
     doc = base_doc()
     doc["lanes"]["prefill"]["524288"] = {"skip": "context limit (262144) including output reserve"}
-    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=262_144)
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=262_152)
     assert row["measurements"]["prefill"]["524288"]["status"] == "unsupported"
     assert "context limit" in row["measurements"]["prefill"]["524288"]["reason"]
     assert row["measurements"]["needles"]["depths"]["1048576"]["status"] == "unsupported"
@@ -285,7 +289,7 @@ def test_validate_rejects_outside_row_without_submitter(tmp_path):
 def test_validate_rejects_below_minimum_context(tmp_path):
     d = make_run_dir(tmp_path)
     row = spark.ingest(d, served_context=131_072)
-    assert any("below the required minimum 262144" in e for e in spark.validate_row(row))
+    assert any("below the required minimum 262152" in e for e in spark.validate_row(row))
 
 
 def test_validate_rejects_unpinned_harness(tmp_path):
@@ -402,6 +406,84 @@ def test_long_decode_survives_a_broken_server():
     out = spark.run_long_decode(f"http://127.0.0.1:{dead_port}", "mock-model",
                                 1_048_576, depths=(131_072,), rounds=1, timeout_s=2)
     assert out["131072"]["status"] == "error" and out["131072"]["reason"]
+
+
+# ---------------------------------------------------------------- extended depths (B2)
+
+
+def test_extended_prefill_measured_and_recorded_unsupported_above_limit():
+    with MockEndpoint() as srv:
+        out = spark.measure_extended_prefill(srv.url, "mock-model", 1_048_576, pairs=1)
+    # 512K fits under the 1M limit; 1M does not (depth + 8 > limit) and is recorded, not dropped
+    assert out["524288"]["cold"]["ttft_s"] is not None
+    assert out["524288"]["warm_replay"]["ttft_s"] is not None
+    assert "skip" in out["1048576"] and "exceeds context limit" in out["1048576"]["skip"]
+
+
+def test_extended_needles_measured_and_recorded_unsupported_above_limit():
+    with MockEndpoint() as srv:
+        out = spark.measure_extended_needles(srv.url, "mock-model", 1_048_576)
+    depths = out["depths"]
+    # 262K and 512K needles fit; 1M does not (depth + max_tokens > limit) and is recorded
+    assert depths["262144"]["total"] > 0
+    assert depths["524288"]["total"] > 0
+    assert "skip" in depths["1048576"] and "context limit" in depths["1048576"]["skip"]
+
+
+def test_extended_depths_flag_derived_from_measured_rows_not_plan(tmp_path):
+    # a bundle that only ran their protocol depths must NOT carry the flag
+    doc = base_doc()
+    doc["lanes"]["prefill"] = {d: r for d, r in doc["lanes"]["prefill"].items()
+                               if int(d) in spark.BASE_PREFILL_DEPTHS}
+    nd = doc["lanes"]["needles"]
+    nd["depths"] = {d: r for d, r in nd["depths"].items() if int(d) in spark.BASE_NEEDLE_DEPTHS}
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=1_048_576)
+    assert "bitwidth_extended_depths" not in row["comparability"]["flags"]
+    # the fixture (which has measured 512K prefill + 262K/512K needles) DOES carry it
+    row2 = spark.ingest(make_run_dir(tmp_path / "x"), served_context=1_048_576)
+    assert "bitwidth_extended_depths" in row2["comparability"]["flags"]
+
+
+# ---------------------------------------------------------------- served_context trust (B4)
+
+
+def test_ingest_trusts_bundle_context_limit_over_cli(tmp_path):
+    # the bundle declares 1M; a CLI flag above it is rejected (the bundle is the trusted source)
+    d = make_run_dir(tmp_path)
+    with pytest.raises(BenchFailure) as e:
+        spark.ingest(d, served_context=2_097_152)
+    assert "exceeds the bundle" in str(e.value)
+
+
+def test_ingest_rejects_non_positive_bundle_context_limit(tmp_path):
+    doc = base_doc()
+    doc["appliance"]["context_limit"] = 0
+    d = make_run_dir(tmp_path, doc)
+    with pytest.raises(BenchFailure) as e:
+        spark.ingest(d, served_context=1_048_576)
+    assert "context_limit" in str(e.value)
+
+
+def test_validate_row_requires_served_context_for_sparkmodelbench(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["metadata"]["serving"]["served_context"] = None
+    errs = spark.validate_row(row)
+    assert any("served_context is required" in e for e in errs)
+
+
+def test_validate_row_and_schema_agree_on_null_served_context(tmp_path):
+    # B4: validate_row and the jsonschema contract must agree — null is not acceptable
+    # for a sparkmodelbench row. The schema's allOf branch requires a non-null integer
+    # (minimum 262152); validate_row rejects null with a named error.
+    schema = json.loads((Path(__file__).resolve().parent.parent / "schema" /
+                         "leaderboard.v1.schema.json").read_text())
+    allOf = schema["allOf"][0]["then"]["properties"]["metadata"]["properties"]["serving"]
+    assert allOf["required"] == ["served_context"]
+    assert allOf["properties"]["served_context"]["type"] == "integer"
+    assert allOf["properties"]["served_context"]["minimum"] == 262152
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["metadata"]["serving"]["served_context"] = None
+    assert any("served_context is required" in e for e in spark.validate_row(row))
 
 
 # ---------------------------------------------------------------- CLI

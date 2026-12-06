@@ -87,7 +87,7 @@
             "link_speed": {"type": ["string", "null"]},
             "scheduler": {"type": ["string", "null"], "description": "Their free-text scheduler description."},
             "competing_traffic": {"type": ["string", "null"], "description": "none, or every co-tenant. Never assume a quiet machine."},
-            "served_context": {"type": ["integer", "null"], "minimum": 1, "description": "Wes's rule: >= 262144 for a real sparkmodelbench run. Recorded on every row."},
+            "served_context": {"type": ["integer", "null"], "minimum": 1, "description": "Wes's rule: >= 262152 (recommended_context) for a real sparkmodelbench run. Required (non-null) for sparkmodelbench rows; the bundle's context_limit is the trusted value."},
             "max_num_seqs": {"type": ["integer", "null"], "minimum": 1, "description": "Max concurrent sequences. Required for any concurrency comparison: a C8 number from a server capped at 4 is a queue, not a throughput result."},
             "portable": {"type": "boolean", "description": "Chat-only mode: exact token-ID prefill and prompt logprobs are unavailable."},
             "effort": {"type": ["string", "null"], "enum": ["low", "medium", "xhigh", "default", null]}
@@ -142,7 +142,7 @@
       "if": {"properties": {"kind": {"const": "sparkmodelbench"}}, "required": ["kind"]},
       "then": {
         "properties": {
-          "metadata": {"properties": {"serving": {"properties": {"served_context": {"type": "integer", "minimum": 262144}}, "required": ["served_context"]}}, "required": ["serving"]},
+          "metadata": {"properties": {"serving": {"properties": {"served_context": {"type": "integer", "minimum": 262152}}, "required": ["served_context"]}}, "required": ["serving"]},
           "provenance": {"properties": {"submitter": {"type": "object"}}}
         }
       }
