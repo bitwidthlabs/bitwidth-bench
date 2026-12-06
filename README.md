@@ -1,10 +1,54 @@
 # bitwidth-bench
 
-Run the [bitwidth.ai](https://bitwidth.ai) community llama.cpp benchmark suite
-(`bitwidth-suite-v0`, and `bitwidth-suite-v1` with multi-stream tests) on your own GPU and submit the result to the leaderboard.
-MIT licensed. Python 3.9+, no dependencies.
+The [bitwidth.ai](https://bitwidth.ai) model benchmark suite. **SparkModelBench** (Enntity
+Labs' pinned wrapper around Alex Ellis's RigMark and RigMark Quality) is the core of the suite
+as of 1.0.0: decode, prefill to 256K, staggered C4, 12 quality tasks, 2-hop needles and
+prompt-logprob fidelity, plus Bitwidth's own 512K/1M extensions and long-context decode lane
+(`bitwidth-suite-v2`). The community llama.cpp runner (`bitwidth-suite-v0`, and `bitwidth-suite-v1`
+with multi-stream tests) still works and its results keep their own suite version.
+Our own MIT code is the runner, the ingest, the schema and the docs; the harness is a pinned
+AGPL-3.0 submodule we never edit. Python 3.9+ for the runner, no dependencies.
 
-## What it does
+- Why this suite: [`REPLACE-VS-IMPROVE.md`](REPLACE-VS-IMPROVE.md)
+- License position (AGPL-3.0): [`docs/LICENSE-SPARK.md`](docs/LICENSE-SPARK.md)
+- Leaderboard row contract: [`docs/LEADERBOARD-IMPORT.md`](docs/LEADERBOARD-IMPORT.md)
+
+## SparkModelBench lanes (the core suite)
+
+```bash
+git submodule update --init --recursive      # vendor/sparkmodelbench @ a90736ba + RigMark pins
+bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME \
+    --metadata appliance.json --served-context 262144 --max-num-seqs 8 \
+    --out-dir runs/qwen-256k --row runs/qwen-256k.row.json --long-decode
+bitwidth-bench spark-ingest their-run --served-context 262144 --max-num-seqs 8 \
+    --channel community --submitter their-handle --row their-run.row.json
+bitwidth-bench lb-validate runs/qwen-256k.row.json
+```
+
+- `spark-run` launches the **pinned** harness (`vendor/sparkmodelbench/run.py`) as a subprocess
+  and ingests their `result.json` / `CARD.md` / `SHA256SUMS` into a `bitwidth-lb.v1` row. Their
+  raw files are kept as produced; we never rewrite them.
+- `spark-ingest` accepts an outside submission in the same format, with provenance
+  (`--channel`, `--submitter`, `--submitter-contact`, `--submitter-url`).
+- **Context rule:** a real run refuses to start below 262,144 served context, and a row below it
+  fails validation. Any depth above the served max is recorded as `unsupported` with a reason.
+  Serve at **264,192** or more if the whole published protocol must actually run: RigMark checks
+  `depth + 8` for prefill and `depth + 2048` for needles against the limit, so 262,144 silently
+  skips the 256K depths. `--dry-run` prints the pin, the plan and the exact command, and sends
+  nothing.
+- Lanes: `decode,prefill,c4,quality,needles,fidelity` by default; name `concurrency` for
+  RigMark's 1/2/4/8 sweep. `--long-decode` adds our lane (decode tok/s and TTFT at
+  128K/256K/512K/1M) — Bitwidth's, flagged as an extension, as are prefill 512K/1M and needles
+  256K/512K/1M.
+- `check_pin()` refuses a run when the submodule is not at the pinned sha, when the nested
+  RigMark checkouts do not match their gitlinks, or when their tree is dirty.
+- Rows are **not** submitted by `submit`: the leaderboard API has no v2 endpoint yet. Hand them
+  to the import (see `docs/LEADERBOARD-IMPORT.md`).
+- The quality lane needs Docker (`docker build -t rigmark-quality-runtime:0.4
+  vendor/sparkmodelbench/upstream/rigmark-quality/quality_suite`); a lane that cannot run is
+  recorded as `lane_error:<lane>`, never dropped.
+
+## What the llama.cpp runner does
 
 - Checks that `llama-bench` (llama.cpp, pin: `v1.0.0`, commit `b1b770d9`) is installed.
   Other builds work, and their results go on a separate "other build" row.
@@ -43,7 +87,7 @@ larger files may not fit in 24 GB of VRAM.
 ## Use
 
 ```bash
-pip install git+https://github.com/bitwidthlabs/bitwidth-bench@v0.2.0
+pip install "bitwidth-bench @ git+https://github.com/bitwidthlabs/bitwidth-bench@v1.0.0"
 # or, from a local clone: pip install .
 # or: python3 -m bitwidth_bench ...
 bitwidth-bench run --suite bitwidth-suite-v0 --model qwen3.5-9b-q4_k_m --download --out result.json
@@ -117,8 +161,32 @@ A non-loopback `--base-url` needs `--allow-remote` (power is then not sampled).
 The token is read only from `BITWIDTH_BENCH_TOKEN` and is never printed or written.
 The server, not the runner, sets the hardware id, trust label and submitter.
 
+## License and attribution
+
+Our code (`bitwidth_bench/`, `schema/`, `tests/`, `docs/`) is MIT (`LICENSE`).
+
+The benchmark harness is **not** ours and is **not** MIT. `vendor/sparkmodelbench` is a pinned
+Git submodule of [Enntity/sparkmodelbench](https://github.com/Enntity/sparkmodelbench) at
+`a90736ba4becf1ef35970f0a2232881c162776ad`, **AGPL-3.0-only**, which in turn pins Alex Ellis /
+OpenFaaS Ltd's [RigMark](https://github.com/alexellis/rigmark)
+(`946394fa53db83a6865f6e3ae56594e1c299fb2a`) and
+[RigMark Quality](https://github.com/alexellis/rigmark-quality)
+(`452be9d2a9bb19c1085b8048991f6263df9f1b5f`), both MIT. Their `LICENSE`, `NOTICE` and SPDX
+headers ship unchanged; the staggered C4 lane derives from Enntity SparkGLM's
+`bench/four_stream_video.py` at `b83e250`.
+
+We do not edit or copy their files. `bitwidth_bench/spark.py` imports nothing from `vendor/`,
+launches their `run.py` as a subprocess with their own CLI, and reads back the files they write.
+Any change we ever need goes upstream as a PR under AGPL-3.0, and only the merged commit gets
+pinned. Full obligations and compliance status: [`docs/LICENSE-SPARK.md`](docs/LICENSE-SPARK.md).
+
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m pytest tests -q          # or: python3 -m unittest discover -s tests
 ```
+
+88 tests, all offline: no GPU, no model download, no outbound network. The spark lanes run
+against `tests/mock_endpoint.py`, a loopback-only stdlib server that returns fixed placeholders,
+so nothing produced by the suite tests can ever be mistaken for a measurement. The vendored
+submodule must be checked out (`git submodule update --init --recursive`) for the pin tests.

@@ -1,0 +1,3 @@
+[submodule "vendor/sparkmodelbench"]
+	path = vendor/sparkmodelbench
+	url = https://github.com/Enntity/sparkmodelbench

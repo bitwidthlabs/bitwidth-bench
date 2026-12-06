@@ -1,0 +1,133 @@
+{
+  "suite": "a90736ba4becf1ef35970f0a2232881c162776ad",
+  "protocol": {
+    "version": 2,
+    "decode_runs": 5,
+    "decode_cap": 8192,
+    "prefill_depths": [8192, 32768, 65536, 131072, 262144],
+    "prefill_pairs": 3,
+    "c4": {"depth": 16384, "output": 400, "interval_s": 1, "repetitions": 3},
+    "quality_tasks": ["python-expiry", "security-boundary"],
+    "task_seconds": 300,
+    "task_output_cap": 8192,
+    "fidelity": {"corpus": "fidelity_corpus.json", "skip_tokens": 32, "timeout_s": 900},
+    "needles": {
+      "seed": 20261202,
+      "depths": [{"depth": 16384, "rows": 560}, {"depth": 131072, "rows": 4250}],
+      "tables_per_depth": 2,
+      "queries_per_table": 3,
+      "max_tokens": 2048,
+      "timeout_s": 900
+    },
+    "concurrency": {"levels": [1, 2, 4, 8], "rounds": 3, "output": 256, "workload": "code", "seed": 20260905}
+  },
+  "upstreams": {
+    "rigmark": "946394fa53db83a6865f6e3ae56594e1c299fb2a",
+    "rigmark-quality": "452be9d2a9bb19c1085b8048991f6263df9f1b5f"
+  },
+  "model": "mock-model",
+  "appliance": {
+    "hardware": "mock (test fixture, not a machine)",
+    "topology": "TP=1 mock",
+    "negotiated_link_speed": "not applicable",
+    "kv_cache_dtype": "mock",
+    "serving_engine": "mock-endpoint/1.0",
+    "serving_image": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "context_limit": 1048576,
+    "scheduler": "mock, max-num-seqs 4",
+    "competing_traffic": "none",
+    "model": "bitwidth-lab/mock-model",
+    "model_revision": "0000000000000000000000000000000000000000",
+    "quantisation": "mock",
+    "drafter": "none"
+  },
+  "trial": "000000000000000000000000",
+  "comparison_id": "bitwidth-test",
+  "effort": "low",
+  "portable": false,
+  "requested": ["decode", "prefill", "c4", "quality", "needles", "fidelity", "concurrency"],
+  "lanes": {
+    "decode": {
+      "code": {"tokens_s": 42.0, "last_s": 43.0, "output_tokens": [100, 100, 100, 100, 100],
+               "gate": {"passed": 5, "total": 5}},
+      "prose": {"tokens_s": 41.5, "last_s": 42.5, "output_tokens": [90, 90, 90, 90, 90],
+                "gate": {"passed": 5, "total": 5}},
+      "structured": {"tokens_s": 43.0, "last_s": 5.0, "output_tokens": [80, 80, 80, 80, 80],
+                     "gate": {"passed": 5, "total": 5}}
+    },
+    "prefill": {
+      "8192": {"cold": {"ttft_s": 2.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+               "warm_replay": {"ttft_s": 0.05, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "32768": {"cold": {"ttft_s": 8.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+                "warm_replay": {"ttft_s": 0.2, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "65536": {"cold": {"ttft_s": 16.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+                "warm_replay": {"ttft_s": 0.4, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "131072": {"cold": {"ttft_s": 32.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+                 "warm_replay": {"ttft_s": 0.8, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "262144": {"cold": {"ttft_s": 64.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+                 "warm_replay": {"ttft_s": 1.6, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "524288": {"cold": {"ttft_s": 128.0, "tokens_s": 4096.0, "cached_tokens": [0, 0, 0]},
+                 "warm_replay": {"ttft_s": 3.2, "tokens_s": 163840.0, "cached_tokens": [0, 0, 0]}},
+      "1048576": {"skip": "context limit (1048576) including output reserve"}
+    },
+    "c4": {
+      "warmup": {"complete": true, "wall_s": 33.0, "streams": [
+        {"ttft_s": 8.0, "max_visible_gap_s": 10.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 9.0, "max_visible_gap_s": 9.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 10.0, "max_visible_gap_s": 8.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 11.0, "max_visible_gap_s": 7.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}}]},
+      "1": {"complete": true, "wall_s": 33.0, "streams": [
+        {"ttft_s": 8.0, "max_visible_gap_s": 10.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 9.0, "max_visible_gap_s": 9.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 10.0, "max_visible_gap_s": 8.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 11.0, "max_visible_gap_s": 7.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}}]},
+      "2": {"complete": true, "wall_s": 32.0, "streams": [
+        {"ttft_s": 7.0, "max_visible_gap_s": 9.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 8.0, "max_visible_gap_s": 8.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 9.0, "max_visible_gap_s": 7.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 10.0, "max_visible_gap_s": 6.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}}]},
+      "3": {"complete": true, "wall_s": 31.0, "streams": [
+        {"ttft_s": 6.0, "max_visible_gap_s": 8.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 7.0, "max_visible_gap_s": 7.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 8.0, "max_visible_gap_s": 6.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        {"ttft_s": 9.0, "max_visible_gap_s": 5.0, "usage": {"prompt_tokens": 16000, "completion_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}}]}
+    },
+    "quality": {
+      "python-expiry": {"passed": true, "finished": true, "wall_s": 24.0, "failure": null, "tokens": 1000},
+      "security-boundary": {"passed": false, "finished": true, "wall_s": 14.0,
+                            "failure": "refused", "tokens": 600}
+    },
+    "fidelity": {
+      "supported": true,
+      "api_mode": "echo",
+      "corpus_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "skip_tokens": 32,
+      "short": {"chunks": 46, "scored_tokens": 24000, "mean_nll": 1.0, "ppl": 2.718, "non_finite": 0, "wall_s": 12.0},
+      "long_32k": {"chunks": 1, "scored_tokens": 32000, "mean_nll": 1.1, "ppl": 3.0, "non_finite": 0, "wall_s": 40.0},
+      "overall": {"chunks": 47, "scored_tokens": 56000, "mean_nll": 1.05, "ppl": 2.86, "non_finite": 0, "wall_s": 52.0}
+    },
+    "needles": {
+      "passed": 12,
+      "total": 12,
+      "pass_rate": 1.0,
+      "wall_s": 210.0,
+      "depths": {
+        "16384": {"passed": 6, "total": 6, "prompt_tokens_median": 19000, "wall_s": 12.0},
+        "131072": {"passed": 6, "total": 6, "prompt_tokens_median": 144000, "wall_s": 80.0},
+        "262144": {"passed": 0, "total": 0, "prompt_tokens_median": null, "wall_s": 0.0},
+        "1048576": {"skip": "context limit (1048576) including output reserve"}
+      }
+    },
+    "concurrency": {
+      "1": {"aggregate_tokens_s": 81.0, "stream_tokens_s": 86.0, "stream_ttft_s": 0.2,
+            "output_tokens": [256, 256, 256]},
+      "2": {"aggregate_tokens_s": 125.0, "stream_tokens_s": 69.0, "stream_ttft_s": 0.3,
+            "output_tokens": [512, 512, 512]},
+      "4": {"aggregate_tokens_s": 190.0, "stream_tokens_s": 54.0, "stream_ttft_s": 0.3,
+            "output_tokens": [1024, 1024, 1024]},
+      "8": {"aggregate_tokens_s": 185.0, "stream_tokens_s": 51.0, "stream_ttft_s": 2.5,
+            "output_tokens": [2048, 2048, 2048]}
+    }
+  },
+  "errors": {}
+}

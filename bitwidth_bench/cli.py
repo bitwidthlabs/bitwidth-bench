@@ -4,6 +4,11 @@
   bitwidth-bench run --suite bitwidth-suite-v1 --out result.json   (adds 1/2/4/8/10 concurrent streams)
   bitwidth-bench serve-bench --base-url http://127.0.0.1:8000 --served-model NAME --runtime vLLM --out lab.json
   bitwidth-bench submit result.json        (token from env BITWIDTH_BENCH_TOKEN)
+
+  bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME --metadata appliance.json \
+      --served-context 262144 --out-dir runs/x --row row.json      (SparkModelBench, suite-v2)
+  bitwidth-bench spark-ingest runs/x --served-context 262144 --row row.json   (our run or an outside submission)
+  bitwidth-bench lb-validate row.json      (check a leaderboard row against the schema rules)
 """
 from __future__ import annotations
 
@@ -21,6 +26,7 @@ from typing import Any
 
 from . import __version__
 from . import ms_client
+from . import spark
 from .core import (
     USER_AGENT, BenchFailure, PowerSampler, ServerProcess, build_record, concurrency_block, download_model,
     find_llama_bench, find_llama_server, host_facts, is_pinned, load_suite, nvidia_info, parse_llama_json,
@@ -355,6 +361,131 @@ def cmd_serve_bench(a: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- SparkModelBench (suite-v2)
+
+
+def _read_served_context(a: argparse.Namespace) -> int | None:
+    if getattr(a, "served_context", None):
+        return int(a.served_context)
+    if getattr(a, "metadata", None):
+        try:
+            v = json.loads(Path(a.metadata).read_text()).get("context_limit")
+            return int(v) if isinstance(v, int) else None
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def cmd_spark_run(a: argparse.Namespace) -> int:
+    """Run the pinned SparkModelBench harness against an endpoint, then ingest to a row."""
+    from . import spark
+
+    pin = spark.check_pin(a.vendor, require_clean=not a.dry_run)
+    prot = spark.protocol(a.vendor)
+    lanes = tuple(a.lanes.split(",")) if a.lanes else spark.DEFAULT_LANES
+    for lane in lanes:
+        if lane not in spark.LANES:
+            raise BenchFailure(f"unknown lane {lane!r}; choose from {', '.join(spark.LANES)}", 2)
+    served = _read_served_context(a)
+    plan = spark.build_plan(served, lanes=lanes + (("long_decode",) if a.long_decode else ()), prot=prot)
+    if not a.metadata or not Path(a.metadata).is_file():
+        raise BenchFailure("--metadata is required: it is the appliance.json SparkModelBench records "
+                           "(hardware, engine, image digest, context limit, scheduler)", 2)
+    if a.dry_run:
+        print(json.dumps({"harness": pin, "plan": plan,
+                          "would_run": spark.spark_argv(a.base_url, a.model, Path(a.metadata),
+                                                        Path(a.out_dir), lanes=lanes,
+                                                        comparison_id=a.comparison_id, effort=a.effort,
+                                                        portable=a.portable, trial=a.trial, vendor=a.vendor)},
+                         indent=2))
+        print(f"\ndry run: nothing was sent and no directory was created. Served context {served}; "
+              f"minimum for a real run is {spark.MIN_SERVED_CONTEXT}.", file=sys.stderr)
+        return 0
+    spark.enforce_context_rule(served, dry_run=False)
+    res = spark.run_spark(base_url=a.base_url, model=a.model, metadata=Path(a.metadata), out=Path(a.out_dir),
+                          lanes=lanes, comparison_id=a.comparison_id, effort=a.effort, portable=a.portable,
+                          trial=a.trial, timeout=a.timeout, vendor=a.vendor, log=_log)
+    if res["result"] is None:
+        _err(f"the harness produced no result.json (exit {res['exit']}); see {a.out_dir}")
+        return res["exit"] or 5
+    long_decode = None
+    if a.long_decode:
+        _log("bitwidth long_decode lane (ours, not SparkModelBench)...")
+        long_decode = spark.run_long_decode(a.base_url, a.model, served, allow_remote=a.allow_remote,
+                                            rounds=a.long_decode_rounds, log=_log)
+    row = spark.ingest(Path(a.out_dir), served_context=served, max_num_seqs=a.max_num_seqs,
+                       long_decode=long_decode, plan=plan, notes=a.description,
+                       submitter={"name": "bitwidth-lab", "kind": "lab"}, channel="lab")
+    errs = spark.validate_row(row)
+    text = json.dumps(row, indent=2)
+    if a.row:
+        Path(a.row).write_text(text + "\n")
+    else:
+        print(text)
+    for e in errs:
+        _err("row invalid: " + e)
+    _log(f"harness exit {res['exit']}; row {'valid' if not errs else f'has {len(errs)} problem(s)'}")
+    return 0 if not errs else 5
+
+
+def cmd_spark_ingest(a: argparse.Namespace) -> int:
+    """Ingest a SparkModelBench run directory (ours, or an outside submission) into a row."""
+    from . import spark
+
+    spark.check_pin(a.vendor)  # refuse to label a row when our pin is not the checked-out one
+    if a.channel != "lab" and not a.submitter:
+        raise BenchFailure(f"--submitter is required for channel {a.channel!r}: every outside row must name who "
+                           "stands behind it", 2)
+    served = _read_served_context(a)
+    plan = spark.build_plan(served, prot=spark.protocol(a.vendor))
+    submitter = None
+    if a.submitter:
+        submitter = {"name": a.submitter, "kind": "community", "contact": a.submitter_contact,
+                     "source_url": a.submitter_url}
+    long_decode = None
+    if a.long_decode_json:
+        long_decode = json.loads(Path(a.long_decode_json).read_text())
+    row = spark.ingest(Path(a.dir), served_context=served, max_num_seqs=a.max_num_seqs,
+                       submitter=submitter, channel=a.channel, long_decode=long_decode, plan=plan,
+                       notes=a.description)
+    errs = spark.validate_row(row)
+    text = json.dumps(row, indent=2)
+    if a.row:
+        Path(a.row).write_text(text + "\n")
+    else:
+        print(text)
+    for e in errs:
+        _err("row invalid: " + e)
+    if not a.allow_unverified_sums and not (row["raw"]["sha256sums"] or {}).get("verified"):
+        _err("SHA256SUMS did not verify: " + str((row["raw"]["sha256sums"] or {}).get("reason")))
+        return 5
+    return 0 if not errs else 5
+
+
+def cmd_lb_validate(a: argparse.Namespace) -> int:
+    """Validate one or more leaderboard rows (a row, or a file with {"results": [...]})."""
+    from . import spark
+
+    doc = json.loads(Path(a.file).read_text() if a.file != "-" else sys.stdin.read())
+    rows = doc["results"] if isinstance(doc, dict) and isinstance(doc.get("results"), list) else \
+        (doc if isinstance(doc, list) else [doc])
+    bad = 0
+    for i, row in enumerate(rows):
+        errs = spark.validate_row(row)
+        rid = (row or {}).get("row_id", f"#{i}")
+        if errs:
+            bad += 1
+            print(f"{rid}: INVALID")
+            for e in errs:
+                print(f"  - {e}")
+        else:
+            print(f"{rid}: ok ({row.get('kind')}, {row.get('suite_version')}, "
+                  f"{(row.get('provenance') or {}).get('channel')})")
+    if bad:
+        _err(f"{bad} of {len(rows)} row(s) would be refused by the leaderboard")
+    return 1 if bad else 0
+
+
 def load_results(path: str) -> list[dict[str, Any]]:
     text = sys.stdin.read() if path == "-" else Path(path).read_text()
     doc = json.loads(text)
@@ -422,6 +553,12 @@ def cmd_submit(a: argparse.Namespace) -> int:
     if not token:
         raise BenchFailure("set BITWIDTH_BENCH_TOKEN (create one on your bitwidth.ai account page)", 2)
     for rec in results:
+        # A bitwidth-lb.v1 row is not a llama.cpp suite record: the leaderboard API has no
+        # v2 endpoint yet, so refuse rather than post a row the site would reject or mislabel.
+        if rec.get("schema") == spark.ROW_SCHEMA:
+            raise BenchFailure("this is a bitwidth-lb.v1 leaderboard row (spark-run / spark-ingest). It is not "
+                               "submitted by this runner: hand it to the leaderboard import, see "
+                               "docs/LEADERBOARD-IMPORT.md", 2)
         kind = (rec.get("community") or {}).get("kind")
         if kind == "serve-bench":
             raise BenchFailure("serve-bench files are Bitwidth Labs packets, not suite results; they cannot be submitted", 2)
@@ -500,6 +637,54 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--api", default=os.environ.get("BITWIDTH_BENCH_API", DEFAULT_API))
     s.add_argument("--dry-run", action="store_true", help="print what would be sent, send nothing")
     s.set_defaults(fn=cmd_submit)
+
+    def _common_spark(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--vendor", help="path to the vendored SparkModelBench checkout (default: vendor/sparkmodelbench)")
+
+    k = sub.add_parser("spark-run", help="run the pinned SparkModelBench harness against an endpoint and ingest the row")
+    k.add_argument("--base-url", required=True, help="server root, e.g. http://127.0.0.1:8000")
+    k.add_argument("--model", required=True, help="served model id")
+    k.add_argument("--metadata", required=True, help="appliance.json (hardware, engine, context_limit, scheduler)")
+    k.add_argument("--out-dir", required=True, help="new directory for their raw result.json/CARD.md/SHA256SUMS")
+    k.add_argument("--lanes", help="comma list from decode,prefill,c4,quality,needles,fidelity,concurrency "
+                                  "(default: all but concurrency)")
+    k.add_argument("--served-context", type=int, help="served context of the endpoint; required for a real run "
+                                                       f"and must be >= {spark.MIN_SERVED_CONTEXT}")
+    k.add_argument("--max-num-seqs", type=int, help="the server's max concurrent sequences, recorded in every row")
+    k.add_argument("--comparison-id", default="bitwidth-lab")
+    k.add_argument("--trial", help="shared text salt for a matched two-contender comparison")
+    k.add_argument("--effort", choices=["low", "medium", "xhigh", "default"], default="low")
+    k.add_argument("--portable", action="store_true", help="chat-only endpoint: skip exact prefill, standard C4 fields")
+    k.add_argument("--long-decode", action="store_true", help="also run the Bitwidth long-context decode lane")
+    k.add_argument("--long-decode-rounds", type=int, default=3)
+    k.add_argument("--allow-remote", action="store_true", help="allow a non-loopback base URL for our own lanes")
+    k.add_argument("--timeout", type=int, default=5400, help="seconds for the whole harness run")
+    k.add_argument("--description", help="notes for the row (paths, hosts and emails are stripped)")
+    k.add_argument("--row", help="write the leaderboard row here")
+    k.add_argument("--dry-run", action="store_true", help="print the pin, the plan and the command; send nothing")
+    _common_spark(k)
+    k.set_defaults(fn=cmd_spark_run)
+
+    g = sub.add_parser("spark-ingest", help="ingest a SparkModelBench run dir (ours or an outside submission) into a row")
+    g.add_argument("dir", help="directory holding their result.json (and CARD.md / SHA256SUMS)")
+    g.add_argument("--served-context", type=int, help="served context; falls back to the appliance context_limit")
+    g.add_argument("--max-num-seqs", type=int)
+    g.add_argument("--channel", choices=["lab", "community", "import"], default="community",
+                   help="lab for our own runs; community/import for outside submissions")
+    g.add_argument("--submitter", help="who stands behind this row (required unless --channel lab)")
+    g.add_argument("--submitter-contact", help="how we reached them (handle or email), recorded verbatim")
+    g.add_argument("--submitter-url", help="link to their published run or PR")
+    g.add_argument("--long-decode-json", help="merge a saved Bitwidth long_decode block into the row")
+    g.add_argument("--description", help="notes for the row")
+    g.add_argument("--row", help="write the row here (default: print)")
+    g.add_argument("--allow-unverified-sums", action="store_true",
+                   help="import even when their SHA256SUMS do not verify (the row records it)")
+    _common_spark(g)
+    g.set_defaults(fn=cmd_spark_ingest)
+
+    v = sub.add_parser("lb-validate", help="check a leaderboard row against the schema rules")
+    v.add_argument("file", help="row JSON, or - for stdin")
+    v.set_defaults(fn=cmd_lb_validate)
     return p
 
 

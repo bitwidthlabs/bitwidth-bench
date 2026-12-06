@@ -1,0 +1,739 @@
+"""SparkModelBench lane: pin check, plan, context rule, ingest, validation.
+
+The harness itself is Enntity Labs' SparkModelBench (AGPL-3.0-only), vendored as a
+pinned Git submodule at ``vendor/sparkmodelbench``. This module never edits or copies
+their files: it imports nothing from them, launches their ``run.py`` as a subprocess,
+and reads back the ``result.json`` / ``CARD.md`` / ``SHA256SUMS`` they produce.
+
+Everything Bitwidth adds on top (the 512K/1M depth extension, the long-context decode
+lane, the leaderboard row, comparability flags) is labelled as ours, so a reader can
+tell a published SparkModelBench number from a Bitwidth extension.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from .core import BenchFailure
+from .redact import Redactor
+
+# ---------------------------------------------------------------- pins
+
+VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor" / "sparkmodelbench"
+PINNED_SHA = "a90736ba4becf1ef35970f0a2232881c162776ad"
+UPSTREAM_URL = "https://github.com/Enntity/sparkmodelbench"
+UPSTREAM_LICENSE = "AGPL-3.0-only"
+# RigMark and RigMark Quality are MIT, pinned as *their* nested submodules.
+NESTED_PINS = {
+    "upstream/rigmark": "946394fa53db83a6865f6e3ae56594e1c299fb2a",
+    "upstream/rigmark-quality": "452be9d2a9bb19c1085b8048991f6263df9f1b5f",
+}
+# Their result.json reports the same commits keyed by directory basename.
+NESTED_PINS_BASE = {k.split("/")[-1]: v for k, v in NESTED_PINS.items()}
+HARNESS_NAME = "sparkmodelbench"
+ROW_SCHEMA = "bitwidth-lb.v1"           # the leaderboard row contract (schema/leaderboard.v1.schema.json)
+SUITE_ID = "bitwidth-suite-v2"          # SparkModelBench protocol v2 is the core suite
+PREV_SUITE_IDS = ("bitwidth-suite-v0", "bitwidth-suite-v1")
+
+# Wes's rule (Dec 5 2026): a real run must be served at at least this context.
+MIN_SERVED_CONTEXT = 262_144
+# Their protocol.json prefill depths; anything above these is a Bitwidth extension.
+BASE_PREFILL_DEPTHS = (8192, 32768, 65536, 131072, 262144)
+EXT_PREFILL_DEPTHS = (524288, 1048576)
+# Their needles depths (rows are theirs); the three above are ours.
+BASE_NEEDLE_DEPTHS = {16384: 560, 32768: 1120, 65536: 2240, 131072: 4250}
+EXT_NEEDLE_DEPTHS = {262144: 8500, 524288: 17000, 1048576: 34000}
+# Long-context decode + TTFT (LC-2 fold-in): ours, no SparkModelBench equivalent.
+LONG_DECODE_DEPTHS = (131072, 262144, 524288, 1048576)
+LONG_DECODE_TOKENS = 128
+# Output reserve RigMark uses when checking a depth against the context limit.
+PREFILL_RESERVE = 8
+LANES = ("decode", "prefill", "c4", "quality", "needles", "fidelity", "concurrency")
+DEFAULT_LANES = ("decode", "prefill", "c4", "quality", "needles", "fidelity")
+OUR_LANES = ("long_decode",)
+
+# ---------------------------------------------------------------- pin check
+
+
+def vendor_head(vendor: Path | None = None, run: Callable[..., Any] = subprocess.check_output) -> str | None:
+    """HEAD of the vendored checkout, or None when it is not initialised."""
+    v = Path(vendor or VENDOR_DIR)
+    if not (v / "run.py").is_file():
+        return None
+    try:
+        return run(["git", "-C", str(v), "rev-parse", "HEAD"], text=True).strip()
+    except (OSError, subprocess.SubprocessError):
+        raise BenchFailure(f"{v} has a run.py but git cannot read its HEAD; it is not a checkout of "
+                           f"{UPSTREAM_URL}. Run: git submodule update --init --recursive", 4)
+
+
+def check_pin(vendor: Path | None = None, *, require_clean: bool = False) -> dict[str, Any]:
+    """Return the pin facts, or raise. Never benchmark against an unpinned harness."""
+    v = Path(vendor or VENDOR_DIR)
+    head = vendor_head(v)
+    if head is None:
+        raise BenchFailure(
+            f"SparkModelBench is not checked out at {v.relative_to(v.parent.parent)}. "
+            f"Run: git submodule update --init --recursive  (pinned {UPSTREAM_URL}@{PINNED_SHA[:12]})", 4)
+    if head != PINNED_SHA:
+        raise BenchFailure(f"vendored SparkModelBench is at {head}, not the pinned {PINNED_SHA}; "
+                           "git submodule update --checkout vendor/sparkmodelbench", 4)
+    if require_clean:
+        dirty = subprocess.run(["git", "-C", str(v), "status", "--porcelain"], capture_output=True,
+                               text=True, check=False).stdout.strip()
+        if dirty:
+            raise BenchFailure("vendored SparkModelBench has local modifications; a measured run must use the "
+                               f"clean pinned tree ({PINNED_SHA[:12]}). Publish any change upstream first — "
+                               "see docs/LICENSE-SPARK.md.", 4)
+    nested = nested_checkout(v)
+    for name, want in NESTED_PINS.items():
+        if nested.get(name) != want:
+            raise BenchFailure(
+                f"vendored SparkModelBench has {name} checked out at {nested.get(name)}, not the pinned {want}. "
+                "RigMark / RigMark Quality are MIT and are the tools that produce the numbers, so they are pinned "
+                f"too: git -C {v} submodule update --init --recursive", 4)
+    return {"sha": head, "url": UPSTREAM_URL, "license": UPSTREAM_LICENSE,
+            "protocol_version": protocol(v)["version"], "nested": dict(NESTED_PINS)}
+
+
+def protocol(vendor: Path | None = None) -> dict[str, Any]:
+    """Their protocol.json, read (never edited) from the pinned checkout."""
+    p = Path(vendor or VENDOR_DIR) / "protocol.json"
+    if not p.is_file():
+        raise BenchFailure(f"{p} missing; run git submodule update --init --recursive", 4)
+    return json.loads(p.read_text())
+
+
+def nested_pins(vendor: Path | None = None) -> dict[str, str]:
+    """gitlink shas of RigMark / RigMark Quality as pinned by the vendored tree."""
+    v = Path(vendor or VENDOR_DIR)
+    out: dict[str, str] = {}
+    try:
+        for line in subprocess.run(["git", "-C", str(v), "ls-tree", "HEAD", "upstream/"],
+                                   capture_output=True, text=True, check=True).stdout.splitlines():
+            m = re.match(r"160000 commit ([0-9a-f]{40})\s+upstream/(\S+)", line)
+            if m:
+                out[m.group(2)] = m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def nested_checkout(vendor: Path | None = None) -> dict[str, str]:
+    """HEAD of each nested submodule as actually checked out on disk.
+
+    Their run.py refuses to start unless the nested checkouts match the gitlinks, and it
+    is the tree that produces the numbers, so we verify the same thing before launching it
+    and before labelling an ingested row. An uninitialised submodule has no entry here.
+    """
+    v = Path(vendor or VENDOR_DIR)
+    out: dict[str, str] = {}
+    for name in NESTED_PINS:
+        d = v / name
+        if not (d / ".git").exists():
+            continue
+        try:
+            out[name] = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"],
+                                       capture_output=True, text=True, check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            out[name] = "unreadable"
+    return out
+
+
+# ---------------------------------------------------------------- plan / context rule
+
+
+def _status_for(depth: int, served: int | None, reserve: int) -> tuple[str, str | None]:
+    if served is None:
+        return "unsupported", "served context unknown; refusing to run this depth"
+    if depth + reserve > served:
+        return "unsupported", f"depth {depth} + reserve {reserve} exceeds served context {served}"
+    return "planned", None
+
+
+def _needle_depths(prot: dict[str, Any] | None) -> dict[int, int]:
+    if prot and prot.get("needles", {}).get("depths"):
+        return {int(x["depth"]): int(x["rows"]) for x in prot["needles"]["depths"]}
+    return dict(BASE_NEEDLE_DEPTHS)
+
+
+def build_plan(served_context: int | None, *, lanes: tuple[str, ...] = DEFAULT_LANES,
+               long_decode_tokens: int = LONG_DECODE_TOKENS,
+               prot: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What this endpoint can actually be measured at, with every skip explained.
+
+    Depths above SparkModelBench's protocol are Bitwidth extensions and are flagged,
+    so they can never be confused with a number published on their leaderboard.
+    """
+    pver = (prot or {}).get("version", "?")
+    plan: dict[str, Any] = {"served_context": served_context,
+                            "min_served_context": MIN_SERVED_CONTEXT,
+                            "recommended_context": recommended_context(prot),
+                            "context_rule_ok": bool(served_context and served_context >= MIN_SERVED_CONTEXT),
+                            "lanes": {}}
+    if "prefill" in lanes:
+        base = [int(d) for d in (prot or {}).get("prefill_depths") or BASE_PREFILL_DEPTHS]
+        rows = {}
+        for d in base:
+            st, why = _status_for(d, served_context, PREFILL_RESERVE)
+            rows[str(d)] = {"status": st, "reason": why, "extension": False}
+        for d in EXT_PREFILL_DEPTHS:
+            st, why = _status_for(d, served_context, PREFILL_RESERVE)
+            rows[str(d)] = {"status": st, "reason": why, "extension": True,
+                            "note": f"Bitwidth extension: not in SparkModelBench protocol v{pver}"}
+        plan["lanes"]["prefill"] = {"pairs": (prot or {}).get("prefill_pairs", 3), "depths": rows}
+    if "needles" in lanes:
+        nd = _needle_depths(prot)
+        # Their needles lane reserves its own output budget (max_tokens) against the limit.
+        nd_reserve = int((prot or {}).get("needles", {}).get("max_tokens", 2048))
+        rows = {}
+        for d in sorted({**nd, **EXT_NEEDLE_DEPTHS}):
+            st, why = _status_for(d, served_context, nd_reserve)
+            rows[str(d)] = {"status": st, "reason": why, "rows": (nd if d in nd else EXT_NEEDLE_DEPTHS)[d],
+                            "extension": d not in nd,
+                            "note": None if d in nd else f"Bitwidth extension: not in protocol v{pver}"}
+        plan["lanes"]["needles"] = {
+            "depths": rows,
+            "tables_per_depth": (prot or {}).get("needles", {}).get("tables_per_depth", 2),
+            "queries_per_table": (prot or {}).get("needles", {}).get("queries_per_table", 3)}
+    if "long_decode" in lanes:
+        rows = {}
+        for d in LONG_DECODE_DEPTHS:
+            st, why = _status_for(d, served_context, long_decode_tokens)
+            rows[str(d)] = {"status": st, "reason": why, "gen_tokens": long_decode_tokens,
+                            "extension": True,
+                            "note": "Bitwidth lane: SparkModelBench has no long-context decode"}
+        plan["lanes"]["long_decode"] = {"depths": rows}
+    for lane in lanes:
+        if lane not in plan["lanes"]:
+            plan["lanes"][lane] = {"status": "planned", "source": HARNESS_NAME}
+    return plan
+
+
+def recommended_context(prot: dict[str, Any] | None = None) -> int:
+    """Smallest served context that runs every depth in *their* protocol.
+
+    RigMark checks depth + 8 for prefill and depth + max_tokens (2048) for needles, so a
+    server at exactly Wes's 262,144 minimum silently skips the 256K prefill depth. Serve
+    at or above this number when the whole published protocol must actually run.
+    """
+    p = prot or {}
+    pre = [int(d) for d in p.get("prefill_depths") or BASE_PREFILL_DEPTHS]
+    nd = [int(x["depth"]) for x in (p.get("needles") or {}).get("depths") or []] or list(BASE_NEEDLE_DEPTHS)
+    reserve_nd = int((p.get("needles") or {}).get("max_tokens", 2048))
+    return max(max(pre) + PREFILL_RESERVE, max(nd) + reserve_nd, MIN_SERVED_CONTEXT)
+
+
+def enforce_context_rule(served_context: int | None, *, dry_run: bool = False) -> None:
+    """Wes's rule: no real run below 262,144 served context. A dry run may proceed."""
+    if dry_run:
+        return
+    if served_context is None:
+        raise BenchFailure("--served-context is required: the leaderboard records the served context of every run "
+                           "and refuses a real run below 262,144", 2)
+    if served_context < MIN_SERVED_CONTEXT:
+        raise BenchFailure(
+            f"served context {served_context} is below the required minimum {MIN_SERVED_CONTEXT}. "
+            "Refusing to start a real run: prefill and 2-hop needles would be silently skipped. "
+            "Re-serve the model at >= 262,144 (e.g. --ctx-size 262144 / --max-model-len 262144), "
+            "or use --dry-run to see the plan.", 2)
+
+
+# ---------------------------------------------------------------- run their harness
+
+
+def spark_argv(base_url: str, model: str, metadata: Path, out: Path, *, lanes: tuple[str, ...],
+               comparison_id: str, effort: str, portable: bool, trial: str | None,
+               vendor: Path | None = None) -> list[str]:
+    v = Path(vendor or VENDOR_DIR)
+    cmd = [sys.executable or "python3", str(v / "run.py"), "--base-url", base_url, "--model", model,
+           "--metadata", str(Path(metadata).resolve()), "--out", str(Path(out).resolve()),
+           "--lanes", *lanes, "--comparison-id", comparison_id, "--effort", effort]
+    if portable:
+        cmd.append("--portable")
+    if trial:
+        cmd.extend(["--trial", trial])
+    return cmd
+
+
+def run_spark(*, base_url: str, model: str, metadata: Path, out: Path, lanes: tuple[str, ...] = DEFAULT_LANES,
+              comparison_id: str = "bitwidth-lab", effort: str = "low", portable: bool = False,
+              trial: str | None = None, timeout: int = 5400, vendor: Path | None = None,
+              runner: Callable[..., Any] = subprocess.run, log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Launch the pinned SparkModelBench run.py. Returns {exit, result, out}."""
+    check_pin(vendor, require_clean=True)
+    for lane in lanes:
+        if lane not in LANES:
+            raise BenchFailure(f"unknown SparkModelBench lane {lane!r}; choose from {', '.join(LANES)}", 2)
+    out = Path(out)
+    if out.exists():
+        raise BenchFailure(f"{out} already exists; SparkModelBench writes one directory per run", 2)
+    write = log or (lambda m: print("  " + m, file=sys.stderr))
+    write(f"launching pinned {HARNESS_NAME}@{PINNED_SHA[:12]} run.py (lanes: {','.join(lanes)})")
+    argv = spark_argv(base_url, model, metadata, out, lanes=lanes, comparison_id=comparison_id,
+                      effort=effort, portable=portable, trial=trial, vendor=vendor)
+    env = dict(os.environ)
+    p = runner(argv, cwd=str(Path(vendor or VENDOR_DIR)), capture_output=True, text=True,
+               timeout=timeout, env=env, check=False)
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout or "").strip().splitlines()[-3:]
+        write("harness exited %d: %s" % (p.returncode, " | ".join(tail)))
+    summary = out / "result.json"
+    return {"exit": p.returncode, "stdout": p.stdout or "", "stderr": p.stderr or "",
+            "result": json.loads(summary.read_text()) if summary.is_file() else None, "out": str(out)}
+
+
+# ---------------------------------------------------------------- ingest
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def verify_sums(out_dir: Path) -> dict[str, Any]:
+    """Check their SHA256SUMS against the files on disk. Missing/mismatched never guessed."""
+    d = Path(out_dir)
+    sums = d / "SHA256SUMS"
+    if not sums.is_file():
+        return {"verified": False, "reason": "SHA256SUMS missing", "checked": 0, "bad": []}
+    checked, bad = 0, []
+    for line in sums.read_text().splitlines():
+        m = re.match(r"([0-9a-f]{64})\s+\*?(.+)$", line.strip())
+        if not m:
+            bad.append("unparsable line: " + line[:80])
+            continue
+        digest, rel = m.group(1), m.group(2)
+        f = d / rel
+        checked += 1
+        if not f.is_file():
+            bad.append(f"{rel}: missing")
+        elif sha256_file(f) != digest:
+            bad.append(f"{rel}: sha256 mismatch")
+    return {"verified": not bad, "reason": None if not bad else "; ".join(bad)[:400],
+            "checked": checked, "bad": bad}
+
+
+def _median(xs: list[Any]) -> float | None:
+    v = [x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    if not v:
+        return None
+    v.sort()
+    n = len(v)
+    return round(v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2, 4)
+
+
+def _flatten_prefill(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Their prefill lane is {depth: {cold|warm_replay: {ttft_s, tokens_s, cached_tokens}}}."""
+    out: dict[str, Any] = {}
+    for depth, record in (raw or {}).items():
+        try:
+            di = int(depth)
+        except (TypeError, ValueError):
+            continue
+        row: dict[str, Any] = {"status": "measured", "extension": di not in BASE_PREFILL_DEPTHS}
+        if "skip" in record:
+            row.update(status="unsupported", reason=str(record["skip"]))
+            out[str(depth)] = row
+            continue
+        for kind in ("cold", "warm_replay"):
+            side = record.get(kind) or {}
+            row[kind] = {"ttft_s": side.get("ttft_s"), "tokens_s": side.get("tokens_s"),
+                         "cached_tokens_median": _median(side.get("cached_tokens") or [])}
+        cold = row.get("cold") or {}
+        row["cold_cache_evidence"] = "unverified" if cold.get("cached_tokens_median") else "cached_tokens=0"
+        out[str(depth)] = row
+    return out
+
+
+def _flatten_needles(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Their needles lane is {passed,total,pass_rate,wall_s,depths:{depth:{...}|{skip:...}}}."""
+    out: dict[str, Any] = {}
+    if not raw:
+        return out
+    for k in ("passed", "total", "pass_rate", "wall_s"):
+        if k in raw:
+            out[k] = raw[k]
+    depths: dict[str, Any] = {}
+    for depth, row in (raw.get("depths") or raw).items():
+        try:
+            di = int(depth)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        d: dict[str, Any] = {"status": "measured", "extension": di not in BASE_NEEDLE_DEPTHS}
+        if "skip" in row:
+            d.update(status="unsupported", reason=str(row["skip"]))
+        else:
+            for k in ("passed", "total", "prompt_tokens_median", "wall_s"):
+                if k in row:
+                    d[k] = row[k]
+        depths[str(depth)] = d
+    out["depths"] = depths
+    return out
+
+
+def _flatten_decode(raw: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for workload, row in (raw or {}).items():
+        out[workload] = {"tokens_s": row.get("tokens_s"), "last_s": row.get("last_s"),
+                         "gate": row.get("gate"), "output_tokens_median": _median(row.get("output_tokens") or [])}
+    return out
+
+
+def _flatten_concurrency(raw: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for level, row in (raw or {}).items():
+        out[str(level)] = {"aggregate_tokens_s": row.get("aggregate_tokens_s"),
+                           "stream_tokens_s": row.get("stream_tokens_s"),
+                           "stream_ttft_s": row.get("stream_ttft_s")}
+    return out
+
+
+def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
+                        *, max_num_seqs: int | None = None) -> list[str]:
+    """Flags about *how* this was measured. Deliberately separate from the suite version,
+    so a v2 row measured in chat-only portable mode is never compared to a strict one."""
+    flags: list[str] = []
+    if doc.get("portable"):
+        flags.append("chat_only_portable")
+    if (doc.get("effort") or "low") != "low":
+        flags.append("effort:" + str(doc.get("effort")))
+    if max_num_seqs is None:
+        # Scheduler concurrency decides whether a long prefill blocks other streams; a row
+        # without it cannot be compared on scheduling behaviour at all.
+        flags.append("max_num_seqs_unknown")
+    lanes = doc.get("lanes") or {}
+    for depth, row in (lanes.get("prefill") or {}).items():
+        if isinstance(row, dict) and "skip" in row:
+            flags.append(f"prefill_skipped:{depth}")
+    for depth, row in ((lanes.get("needles") or {}).get("depths") or {}).items():
+        if isinstance(row, dict) and "skip" in row:
+            flags.append(f"needles_skipped:{depth}")
+    fid = lanes.get("fidelity") or {}
+    if fid and not fid.get("supported", True):
+        flags.append("fidelity_unsupported")
+    for lane in sorted(doc.get("errors") or {}):
+        flags.append(f"lane_error:{lane}")
+    if "concurrency" not in lanes:
+        flags.append("concurrency_not_run")
+    pl = (plan or {}).get("lanes", {})
+    ext = [d for d, r in (pl.get("prefill", {}).get("depths") or {}).items() if r.get("extension")]
+    if ext:
+        flags.append("bitwidth_extended_depths")
+    if pl.get("long_decode"):
+        flags.append("bitwidth_long_decode_lane")
+    return sorted(set(flags))
+
+
+def _clean_submitter(sub: dict[str, Any] | None, red: Redactor) -> dict[str, Any] | None:
+    """Scrub a submitter block, but keep the link that proves it (public URL by design).
+
+    Everything else about an outside submission is free text and gets the same treatment as
+    the rest of the row. source_url is the one field whose whole purpose is to be followed,
+    so it is validated instead of redacted: https, no credentials, no loopback or private
+    address, no local hostname.
+    """
+    if not isinstance(sub, dict):
+        return sub
+    out = dict(red.deep({k: v for k, v in sub.items() if k != "source_url"}))
+    url = sub.get("source_url")
+    if url:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = (parsed.hostname or "").lower()
+        private = (not host or host == "localhost" or host.endswith(".local") or host.endswith(".internal")
+                   or host.startswith("127.") or host.startswith("10.") or host.startswith("192.168.")
+                   or any(host.startswith(f"172.{n}.") for n in range(16, 32)) or host.startswith("::"))
+        if parsed.scheme != "https" or parsed.username or parsed.password or private:
+            raise BenchFailure("provenance.submitter.source_url must be a public https URL with no credentials "
+                               f"(host {host or url!r} is not acceptable); describe the source in --description instead", 2)
+        out["source_url"] = str(url)
+    return out
+
+
+def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | None = None,
+           submitter: dict[str, Any] | None = None, channel: str = "lab",
+           long_decode: dict[str, Any] | None = None, plan: dict[str, Any] | None = None,
+           notes: str | None = None) -> dict[str, Any]:
+    """Turn a SparkModelBench run directory into a bitwidth-lb.v1 row.
+
+    Works for our own runs and for outside submissions that arrive in their format.
+    Raw files are kept as produced; nothing here rewrites them.
+    """
+    d = Path(out_dir)
+    rp = d / "result.json"
+    if not rp.is_file():
+        raise BenchFailure(f"{d}: result.json missing; it is the file SparkModelBench writes", 2)
+    doc = json.loads(rp.read_text())
+    missing = [k for k in ("suite", "protocol", "upstreams", "model", "appliance", "lanes") if k not in doc]
+    if missing:
+        raise BenchFailure(f"{rp}: not a SparkModelBench result.json (missing {', '.join(missing)})", 2)
+    card = d / "CARD.md"
+    sums = verify_sums(d)
+    app = doc.get("appliance") or {}
+    # Their result.json can carry the operator's paths, host names and emails (the appliance
+    # metadata is free text, and so are lane error strings). A row is a publishable artifact,
+    # so everything except the file fingerprints we compute ourselves goes through the
+    # Redactor, the same one the llama.cpp runner scrubs records with.
+    red = Redactor(paths=[str(d), str(Path.cwd())])
+    clean = red.deep
+    meta = {
+        "harness": {"name": HARNESS_NAME, "upstream_sha": doc.get("suite"), "pinned_sha": PINNED_SHA,
+                    "upstream_url": UPSTREAM_URL, "license": UPSTREAM_LICENSE,
+                    "protocol_version": (doc.get("protocol") or {}).get("version"),
+                    "upstreams": doc.get("upstreams") or {},
+                    "runner_version": f"bitwidth-bench/{__version__}"},
+        "model": {"id": doc.get("model"), "repo": app.get("model"), "revision": app.get("model_revision"),
+                  "quantisation": app.get("quantisation"), "kv_cache_dtype": app.get("kv_cache_dtype"),
+                  "drafter": app.get("drafter")},
+        "serving": {"engine": app.get("serving_engine"), "image_digest": app.get("serving_image"),
+                    "hardware": app.get("hardware"), "topology": app.get("topology"),
+                    "link_speed": app.get("negotiated_link_speed"), "scheduler": app.get("scheduler"),
+                    "competing_traffic": app.get("competing_traffic"),
+                    "served_context": served_context if served_context is not None else app.get("context_limit"),
+                    "max_num_seqs": max_num_seqs, "portable": bool(doc.get("portable")),
+                    "effort": doc.get("effort")},
+        "trial": doc.get("trial"), "comparison_id": doc.get("comparison_id"),
+        "requested": doc.get("requested"),
+    }
+    measurements = {
+        "decode": _flatten_decode(doc.get("lanes", {}).get("decode")),
+        "prefill": _flatten_prefill(doc.get("lanes", {}).get("prefill")),
+        "needles": _flatten_needles(doc.get("lanes", {}).get("needles")),
+        "c4": doc.get("lanes", {}).get("c4") or {},
+        "quality": doc.get("lanes", {}).get("quality") or {},
+        "fidelity": doc.get("lanes", {}).get("fidelity") or {},
+        "concurrency": _flatten_concurrency(doc.get("lanes", {}).get("concurrency")),
+    }
+    if long_decode:
+        measurements["long_decode"] = long_decode
+    row = {
+        "schema": ROW_SCHEMA,
+        "row_id": None,
+        "kind": "sparkmodelbench",
+        "suite_version": SUITE_ID,
+        "recorded_at": _dt_now(),
+        "provenance": {
+            "channel": channel,
+            "submitter": _clean_submitter(
+                submitter or ({"name": "bitwidth-lab", "kind": "lab"} if channel == "lab" else None), red),
+            "trust": "bitwidth-verified" if channel == "lab" else "community",
+            "notes": clean(notes),
+        },
+        "metadata": clean(meta),
+        "measurements": clean(measurements),
+        "comparability": {"flags": comparability_flags(doc, plan, max_num_seqs=max_num_seqs),
+                          "suite_version": SUITE_ID,
+                          "protocol_version": (doc.get("protocol") or {}).get("version")},
+        "raw": {"dir": red.text(d.name) or None, "sha256sums": clean(sums),
+                "result_json_sha256": sha256_file(rp),
+                "card_md_sha256": sha256_file(card) if card.is_file() else None,
+                "files": sorted(({"path": str(f.relative_to(d)), "sha256": sha256_file(f),
+                                  "bytes": f.stat().st_size} for f in d.rglob("*") if f.is_file()),
+                                key=lambda x: x["path"]),
+                "retention": "keep result.json, CARD.md and SHA256SUMS beside this row"},
+        "errors": clean(doc.get("errors") or {}),
+    }
+    row["row_id"] = row_id(row)
+    return row
+
+
+def row_id(row: dict[str, Any]) -> str:
+    """Deterministic id: same inputs, same id, so a re-import does not duplicate a row."""
+    md = row.get("metadata") or {}
+    src = "|".join([str(row.get("kind")), str((md.get("model") or {}).get("id")),
+                    str((md.get("harness") or {}).get("upstream_sha")), str(md.get("trial")),
+                    str((row.get("raw") or {}).get("result_json_sha256"))[:16]])
+    return "lb-" + hashlib.sha256(src.encode()).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- long-context decode
+# LC-2 fold-in: SparkModelBench measures decode only on RigMark's short prompts and
+# prefill only at long depth. Nothing in their suite reports decode tok/s or TTFT *at*
+# 128K/256K/512K/1M, which is what a long-context user actually feels. This lane is ours.
+
+
+def run_long_decode(base_url: str, model: str, served_context: int | None, *,
+                    depths: tuple[int, ...] = LONG_DECODE_DEPTHS, gen_tokens: int = LONG_DECODE_TOKENS,
+                    rounds: int = 3, seed: int = 1, timeout_s: float = 1800.0,
+                    allow_remote: bool = False, log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Decode tok/s and TTFT at long depth, with a recorded 'unsupported' above the served context.
+
+    Prompts are built from /tokenize token ids when the server offers it (exact depth),
+    otherwise from deterministic filler text; the mode is recorded either way.
+    """
+    from . import ms_client
+
+    write = log or (lambda m: None)
+    ep = ms_client.Endpoint(base_url, allow_remote=allow_remote)
+    out: dict[str, Any] = {}
+    for depth in depths:
+        st, why = _status_for(int(depth), served_context, gen_tokens)
+        if st != "planned":
+            out[str(depth)] = {"status": "unsupported", "reason": why, "extension": True}
+            continue
+        rows: list[dict[str, Any]] = []
+        mode = "text"
+        for r in range(rounds):
+            pf = ms_client.PromptFactory(ep, model, int(depth), seed=seed + r)
+            mode = pf.mode
+            body = {"model": model, "prompt": pf.make(f"lc-{depth}-{r}"), "max_tokens": gen_tokens,
+                    "temperature": 0.0, "ignore_eos": True, "stream": True,
+                    "stream_options": {"include_usage": True}, "seed": seed + r}
+            t0 = time.time()
+            try:
+                rec = ms_client.stream_one(ep, body, timeout_s)
+            except OSError as exc:
+                rows.append({"run": r + 1, "error": str(exc)[:200]})
+                continue
+            # Same definition RigMark uses: TTFT from send to first measurable event,
+            # decode rate over the first-to-last chunk window, (n_out - 1) numerator.
+            ttft = (round(rec["t_first"] - rec["t_send"], 6)
+                    if rec.get("t_first") is not None and rec.get("t_send") is not None else None)
+            n_out = rec.get("n_out")
+            window = (rec["t_end"] - rec["t_first"]
+                      if rec.get("t_end") is not None and rec.get("t_first") is not None else None)
+            rate = (round((n_out - 1) / window, 3) if isinstance(n_out, int) and n_out > 1
+                    and window is not None and window > 0 else None)
+            rows.append({"run": r + 1, "ok": bool(rec.get("ok")), "ttft_s": ttft,
+                         "prompt_tokens": rec.get("n_in"), "completion_tokens": n_out,
+                         "decode_tokens_s": rate, "chunks": rec.get("chunks"),
+                         "wall_s": round(time.time() - t0, 2), "error": rec.get("error")})
+        ok = [x for x in rows if x.get("ok") and _num(x.get("decode_tokens_s"))]
+        out[str(depth)] = {
+            "status": "measured" if ok else "error",
+            "reason": None if ok else "no usable sample: " + str(next((x.get("error") for x in rows if x.get("error")), "no output")),
+            "extension": True, "prompt_mode": mode, "gen_tokens": gen_tokens, "rounds": rounds,
+            "tokens_s": _median([x["decode_tokens_s"] for x in ok]) if ok else None,
+            "ttft_s": _median([x["ttft_s"] for x in ok if _num(x.get("ttft_s"))]) if ok else None,
+            "prompt_tokens_median": _median([x["prompt_tokens"] for x in ok if _num(x.get("prompt_tokens"))]) if ok else None,
+            "runs": rows,
+        }
+        write(f"long_decode/{depth}: " + (f"{out[str(depth)]['tokens_s']} tok/s" if ok else out[str(depth)]["reason"]))
+    return out
+
+
+# ---------------------------------------------------------------- validation
+# Hand-rolled so the runner stays dependency-free. schema/leaderboard.v1.schema.json is
+# the contract the API validates against with jsonschema.
+
+_REQUIRED = {
+    "schema": str, "row_id": str, "kind": str, "suite_version": str, "recorded_at": str,
+    "provenance": dict, "metadata": dict, "measurements": dict, "comparability": dict, "raw": dict,
+}
+_KINDS = {"sparkmodelbench", "bitwidth-suite"}
+_CHANNELS = {"lab", "community", "import"}
+_TRUST = {"bitwidth-verified", "community", "unverified"}
+_DEPTH_STATUS = {"measured", "planned", "unsupported", "skipped", "error"}
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def validate_row(row: dict[str, Any]) -> list[str]:
+    """Return a list of human-readable problems. Empty list means the row is importable."""
+    errs: list[str] = []
+    if not isinstance(row, dict):
+        return ["row is not an object"]
+    for k, t in _REQUIRED.items():
+        if k not in row:
+            errs.append(f"missing {k}")
+        elif not isinstance(row[k], t):
+            errs.append(f"{k} must be {t.__name__}")
+    if row.get("schema") != ROW_SCHEMA:
+        errs.append(f"schema must be {ROW_SCHEMA}, got {row.get('schema')!r}")
+    if row.get("kind") not in _KINDS:
+        errs.append(f"kind must be one of {sorted(_KINDS)}")
+    if not re.fullmatch(r"lb-[0-9a-f]{16}", str(row.get("row_id"))):
+        errs.append("row_id must match lb-[0-9a-f]{16}")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T[0-9:]+Z", str(row.get("recorded_at"))):
+        errs.append("recorded_at must be a UTC ISO-8601 string")
+
+    prov = row.get("provenance") or {}
+    if prov.get("channel") not in _CHANNELS:
+        errs.append(f"provenance.channel must be one of {sorted(_CHANNELS)}")
+    if prov.get("trust") not in _TRUST:
+        errs.append(f"provenance.trust must be one of {sorted(_TRUST)}")
+    sub = prov.get("submitter")
+    if not isinstance(sub, dict) or not str(sub.get("name") or "").strip():
+        errs.append("provenance.submitter.name is required (who stands behind this row)")
+
+    md = row.get("metadata") or {}
+    har = md.get("harness") or {}
+    if row.get("kind") == "sparkmodelbench":
+        if not re.fullmatch(r"[0-9a-f]{40}", str(har.get("upstream_sha"))):
+            errs.append("metadata.harness.upstream_sha must be the 40-hex SparkModelBench commit that ran")
+        if har.get("upstream_sha") != PINNED_SHA:
+            errs.append(f"metadata.harness.upstream_sha {har.get('upstream_sha')} is not the pinned {PINNED_SHA}")
+        if not isinstance(har.get("protocol_version"), int):
+            errs.append("metadata.harness.protocol_version is required (suite comparability)")
+        if not re.fullmatch(r"[0-9a-f]{40}", str((har.get("upstreams") or {}).get("rigmark"))):
+            errs.append("metadata.harness.upstreams.rigmark pin is required")
+        # The nested MIT tools produce the numbers, so their pins are part of the contract.
+        # Their result.json keys upstreams by directory basename ("rigmark", "rigmark-quality").
+        for name, want in NESTED_PINS_BASE.items():
+            got = (har.get("upstreams") or {}).get(name)
+            if got != want:
+                errs.append(f"metadata.harness.upstreams.{name} {got} is not the pinned {want}")
+    if not str((md.get("model") or {}).get("id") or "").strip():
+        errs.append("metadata.model.id is required")
+    serv = md.get("serving") or {}
+    ctx = serv.get("served_context")
+    if ctx is not None and (not _num(ctx) or ctx < 1):
+        errs.append("metadata.serving.served_context must be a positive integer")
+    if row.get("kind") == "sparkmodelbench" and _num(ctx) and ctx < MIN_SERVED_CONTEXT:
+        errs.append(f"metadata.serving.served_context {ctx} is below the required minimum {MIN_SERVED_CONTEXT}")
+    if serv.get("max_num_seqs") is not None and not _num(serv["max_num_seqs"]):
+        errs.append("metadata.serving.max_num_seqs must be a number when recorded")
+
+    meas = row.get("measurements") or {}
+    for depth, r in (meas.get("prefill") or {}).items():
+        if not re.fullmatch(r"\d+", str(depth)):
+            errs.append(f"measurements.prefill key {depth!r} must be a token depth")
+        if r.get("status") not in _DEPTH_STATUS:
+            errs.append(f"measurements.prefill[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")
+        if r.get("status") == "unsupported" and not r.get("reason"):
+            errs.append(f"measurements.prefill[{depth}] is unsupported without a recorded reason")
+        if r.get("status") == "measured":
+            for side in ("cold", "warm_replay"):
+                if not _num((r.get(side) or {}).get("ttft_s")):
+                    errs.append(f"measurements.prefill[{depth}].{side}.ttft_s is required for a measured depth")
+    for depth, r in ((meas.get("needles") or {}).get("depths") or {}).items():
+        if r.get("status") not in _DEPTH_STATUS:
+            errs.append(f"measurements.needles.depths[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")
+        if r.get("status") == "unsupported" and not r.get("reason"):
+            errs.append(f"measurements.needles.depths[{depth}] is unsupported without a recorded reason")
+        if r.get("status") == "measured" and not (_num(r.get("passed")) and _num(r.get("total"))):
+            errs.append(f"measurements.needles.depths[{depth}] needs passed and total for a measured depth")
+    for depth, r in (meas.get("long_decode") or {}).items():
+        if r.get("status") not in _DEPTH_STATUS:
+            errs.append(f"measurements.long_decode[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")
+        if r.get("status") == "measured" and not _num(r.get("tokens_s")):
+            errs.append(f"measurements.long_decode[{depth}].tokens_s is required for a measured depth")
+
+    comp = row.get("comparability") or {}
+    if not isinstance(comp.get("flags"), list) or any(not isinstance(f, str) for f in comp.get("flags") or []):
+        errs.append("comparability.flags must be a list of strings")
+    if comp.get("suite_version") != row.get("suite_version"):
+        errs.append("comparability.suite_version must equal the row's suite_version")
+
+    raw = row.get("raw") or {}
+    if not re.fullmatch(r"[0-9a-f]{64}", str(raw.get("result_json_sha256"))):
+        errs.append("raw.result_json_sha256 is required (the ingested file must be fingerprinted)")
+    if not isinstance(raw.get("sha256sums"), dict) or "verified" not in raw.get("sha256sums", {}):
+        errs.append("raw.sha256sums.verified is required (their SHA256SUMS must be checked, never assumed)")
+    return errs
+
+
+def _dt_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

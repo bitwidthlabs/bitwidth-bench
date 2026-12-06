@@ -1,0 +1,467 @@
+"""Tests for the SparkModelBench lane (bitwidth_bench.spark) and its CLI wiring.
+
+No GPU, no network beyond loopback, and nothing here measures a real model: the endpoint
+is tests/mock_endpoint.py and the run directory is a synthetic fixture. Numbers are
+placeholders and must never be submitted or published.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bitwidth_bench import spark  # noqa: E402
+from bitwidth_bench.core import BenchFailure  # noqa: E402
+from mock_endpoint import MOCK_APPLIANCE, MockEndpoint  # noqa: E402
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "spark-result.json"
+
+
+def make_run_dir(tmp_path: Path, doc: dict | None = None, *, card: bool = True,
+                 sums: bool = True) -> Path:
+    """Recreate a SparkModelBench output directory the way their run.py writes it."""
+    d = tmp_path / "run"
+    d.mkdir(parents=True, exist_ok=True)
+    doc = doc if doc is not None else json.loads(FIXTURE.read_text())
+    (d / "result.json").write_text(json.dumps(doc, indent=2) + "\n")
+    if card:
+        (d / "CARD.md").write_text("# mock · SparkModelBench\n\nsynthetic fixture, not a measurement\n")
+    if sums:
+        files = sorted(f for f in d.rglob("*") if f.is_file())
+        (d / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(d)}\n" for f in files))
+    return d
+
+
+def base_doc() -> dict:
+    return json.loads(FIXTURE.read_text())
+
+
+# ---------------------------------------------------------------- pin
+
+
+def test_pinned_sha_is_theirs_and_full_length():
+    assert len(spark.PINNED_SHA) == 40 and all(c in "0123456789abcdef" for c in spark.PINNED_SHA)
+    assert spark.UPSTREAM_LICENSE == "AGPL-3.0-only"
+    assert spark.MIN_SERVED_CONTEXT == 262_144
+
+
+def test_check_pin_reads_the_vendored_checkout():
+    info = spark.check_pin()
+    assert info["sha"] == spark.PINNED_SHA
+    assert info["protocol_version"] == 2
+    assert set(info["nested"]) == {"upstream/rigmark", "upstream/rigmark-quality"}
+
+
+def test_check_pin_refuses_uninitialised(tmp_path):
+    with pytest.raises(BenchFailure) as e:
+        spark.check_pin(tmp_path)
+    assert "submodule update" in str(e.value)
+
+
+def test_check_pin_refuses_a_run_py_that_is_not_the_pinned_checkout(tmp_path):
+    (tmp_path / "run.py").write_text("# not the harness")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "run.py"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-qm", "x"], check=True)
+    with pytest.raises(BenchFailure) as e:
+        spark.check_pin(tmp_path)
+    assert "not the pinned" in str(e.value)
+
+
+def test_check_pin_refuses_a_broken_checkout(tmp_path):
+    (tmp_path / "run.py").write_text("# not the harness")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)   # no commits: HEAD unreadable
+    with pytest.raises(BenchFailure) as e:
+        spark.check_pin(tmp_path)
+    assert "cannot read its HEAD" in str(e.value)
+
+
+def test_protocol_is_read_not_copied():
+    p = spark.protocol()
+    assert p["prefill_depths"] == [8192, 32768, 65536, 131072, 262144]
+    assert p["needles"]["seed"] == 20261202
+    assert spark.BASE_PREFILL_DEPTHS == tuple(p["prefill_depths"])   # our constant matches theirs
+    assert {int(x["depth"]) for x in p["needles"]["depths"]} == set(spark.BASE_NEEDLE_DEPTHS)
+
+
+# ---------------------------------------------------------------- context rule + plan
+
+
+def test_real_run_refuses_context_below_262144():
+    for bad in (None, 0, 131_072, 262_143):
+        with pytest.raises(BenchFailure) as e:
+            spark.enforce_context_rule(bad)
+        assert "262144" in str(e.value) or "262,144" in str(e.value)
+
+
+def test_dry_run_may_proceed_without_context():
+    spark.enforce_context_rule(None, dry_run=True)
+    spark.enforce_context_rule(8192, dry_run=True)
+
+
+def test_plan_extends_prefill_and_needles_to_512k_and_1m():
+    plan = spark.build_plan(1_049_600, lanes=("prefill", "needles"), prot=spark.protocol())
+    pre = plan["lanes"]["prefill"]["depths"]
+    assert pre["524288"]["status"] == "planned" and pre["524288"]["extension"] is True
+    assert pre["1048576"]["status"] == "planned"
+    assert "Bitwidth extension" in pre["1048576"]["note"]
+    assert pre["8192"]["extension"] is False
+    nd = plan["lanes"]["needles"]["depths"]
+    assert nd["262144"]["extension"] is True and nd["1048576"]["extension"] is True
+    assert nd["131072"]["extension"] is False and nd["131072"]["rows"] == 4250
+
+
+def test_plan_applies_their_output_reserve_at_the_top_of_the_window():
+    # RigMark checks depth + 8 against the served limit, so a server at exactly 1,048,576
+    # cannot take the 1M prefill depth. We record that as unsupported, never as a pass.
+    plan = spark.build_plan(1_048_576, lanes=("prefill", "needles"), prot=spark.protocol())
+    assert plan["lanes"]["prefill"]["depths"]["524288"]["status"] == "planned"
+    top = plan["lanes"]["prefill"]["depths"]["1048576"]
+    assert top["status"] == "unsupported" and "exceeds served context" in top["reason"]
+    # their needles lane reserves max_tokens (2048), so 1M needles needs more than 1M served
+    assert plan["lanes"]["needles"]["depths"]["1048576"]["status"] == "unsupported"
+    assert plan["lanes"]["needles"]["depths"]["524288"]["status"] == "planned"
+
+
+def test_plan_marks_lengths_above_served_context_unsupported():
+    plan = spark.build_plan(262_144, lanes=("prefill", "needles", "long_decode"), prot=spark.protocol())
+    pre = plan["lanes"]["prefill"]["depths"]
+    # Their own reserve: 262144 + 8 > 262144, so a server at exactly Wes's minimum cannot
+    # run the top prefill depth. Recorded as unsupported with the reason, never as a pass.
+    assert pre["262144"]["status"] == "unsupported" and "exceeds served context" in pre["262144"]["reason"]
+    assert pre["131072"]["status"] == "planned"
+    assert pre["524288"]["status"] == "unsupported" and "exceeds served context" in pre["524288"]["reason"]
+    assert plan["lanes"]["needles"]["depths"]["524288"]["status"] == "unsupported"
+    ld = plan["lanes"]["long_decode"]["depths"]
+    assert ld["131072"]["status"] == "planned" and ld["1048576"]["status"] == "unsupported"
+    assert plan["context_rule_ok"] is True
+
+
+def test_recommended_context_runs_their_whole_protocol():
+    prot = spark.protocol()
+    rec = spark.recommended_context(prot)
+    plan = spark.build_plan(rec, lanes=("prefill", "needles"), prot=prot)
+    # every depth in *their* protocol is planned at the recommended context
+    for d, r in plan["lanes"]["prefill"]["depths"].items():
+        if int(d) in prot["prefill_depths"]:
+            assert r["status"] == "planned", f"prefill {d} not planned at {rec}"
+    for d, r in plan["lanes"]["needles"]["depths"].items():
+        if int(d) in spark.BASE_NEEDLE_DEPTHS:
+            assert r["status"] == "planned", f"needles {d} not planned at {rec}"
+    assert rec >= spark.MIN_SERVED_CONTEXT
+    assert plan["recommended_context"] == rec
+
+
+def test_plan_without_context_records_unknown_reason():
+    plan = spark.build_plan(None, lanes=("prefill",), prot=spark.protocol())
+    row = plan["lanes"]["prefill"]["depths"]["8192"]
+    assert row["status"] == "unsupported" and "unknown" in row["reason"]
+
+
+# ---------------------------------------------------------------- ingest
+
+
+def test_ingest_produces_a_valid_row(tmp_path):
+    d = make_run_dir(tmp_path)
+    row = spark.ingest(d, served_context=1_048_576, max_num_seqs=4)
+    assert spark.validate_row(row) == []
+    assert row["schema"] == "bitwidth-lb.v1" and row["kind"] == "sparkmodelbench"
+    assert row["suite_version"] == "bitwidth-suite-v2"
+    assert row["metadata"]["harness"]["upstream_sha"] == spark.PINNED_SHA
+    assert row["metadata"]["serving"]["max_num_seqs"] == 4
+    assert row["metadata"]["serving"]["served_context"] == 1_048_576
+    assert row["raw"]["sha256sums"]["verified"] is True
+    assert row["raw"]["card_md_sha256"] and len(row["raw"]["files"]) >= 3
+    assert row["provenance"]["channel"] == "lab" and row["provenance"]["trust"] == "bitwidth-verified"
+
+
+def test_ingest_maps_skips_to_unsupported_with_reason(tmp_path):
+    doc = base_doc()
+    doc["lanes"]["prefill"]["524288"] = {"skip": "context limit (262144) including output reserve"}
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=262_144)
+    assert row["measurements"]["prefill"]["524288"]["status"] == "unsupported"
+    assert "context limit" in row["measurements"]["prefill"]["524288"]["reason"]
+    assert row["measurements"]["needles"]["depths"]["1048576"]["status"] == "unsupported"
+    assert row["measurements"]["prefill"]["8192"]["status"] == "measured"
+    assert "prefill_skipped:524288" in row["comparability"]["flags"]
+    assert "needles_skipped:1048576" in row["comparability"]["flags"]
+    assert spark.validate_row(row) == []
+
+
+def test_ingest_marks_extension_depths(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    assert row["measurements"]["prefill"]["8192"]["extension"] is False
+    assert row["measurements"]["prefill"]["524288"]["extension"] is True
+    assert row["measurements"]["needles"]["depths"]["131072"]["extension"] is False
+    assert row["measurements"]["needles"]["depths"]["262144"]["extension"] is True
+    # their own cold-cache evidence is carried, never invented
+    assert row["measurements"]["prefill"]["8192"]["cold_cache_evidence"] == "cached_tokens=0"
+
+
+def test_ingest_keeps_their_raw_files_untouched(tmp_path):
+    d = make_run_dir(tmp_path)
+    before = {f: (d / f).read_bytes() for f in ("result.json", "CARD.md", "SHA256SUMS")}
+    spark.ingest(d, served_context=1_048_576)
+    for f, blob in before.items():
+        assert (d / f).read_bytes() == blob, f"{f} was modified by ingest"
+
+
+def test_ingest_detects_tampered_sums(tmp_path):
+    d = make_run_dir(tmp_path)
+    (d / "CARD.md").write_text("# edited after the fact\n")
+    row = spark.ingest(d, served_context=1_048_576)
+    assert row["raw"]["sha256sums"]["verified"] is False
+    assert "CARD.md" in row["raw"]["sha256sums"]["reason"]
+
+
+def test_ingest_requires_result_json(tmp_path):
+    empty = tmp_path / "nothing"
+    empty.mkdir()
+    with pytest.raises(BenchFailure):
+        spark.ingest(empty, served_context=262_144)
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "result.json").write_text('{"hello": 1}')
+    with pytest.raises(BenchFailure) as e:
+        spark.ingest(bad, served_context=262_144)
+    assert "not a SparkModelBench result.json" in str(e.value)
+
+
+def test_row_id_is_stable_and_content_bound(tmp_path):
+    d = make_run_dir(tmp_path)
+    a = spark.ingest(d, served_context=1_048_576)
+    b = spark.ingest(d, served_context=1_048_576)
+    assert a["row_id"] == b["row_id"] and a["row_id"].startswith("lb-")
+    doc = base_doc()
+    doc["trial"] = "different-salt"
+    c = spark.ingest(make_run_dir(tmp_path / "x", doc), served_context=1_048_576)
+    assert c["row_id"] != a["row_id"]
+
+
+# ---------------------------------------------------------------- validation
+
+
+def test_validate_rejects_outside_row_without_submitter(tmp_path):
+    d = make_run_dir(tmp_path)
+    row = spark.ingest(d, served_context=1_048_576, channel="community", submitter=None)
+    errs = spark.validate_row(row)
+    assert any("submitter" in e for e in errs)
+
+
+def test_validate_rejects_below_minimum_context(tmp_path):
+    d = make_run_dir(tmp_path)
+    row = spark.ingest(d, served_context=131_072)
+    assert any("below the required minimum 262144" in e for e in spark.validate_row(row))
+
+
+def test_validate_rejects_unpinned_harness(tmp_path):
+    doc = base_doc()
+    doc["suite"] = "f" * 40
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=1_048_576)
+    errs = spark.validate_row(row)
+    assert any("not the pinned" in e for e in errs)
+
+
+def test_validate_rejects_missing_upstream_pin(tmp_path):
+    doc = base_doc()
+    doc["upstreams"] = {}
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=1_048_576)
+    assert any("rigmark pin" in e for e in spark.validate_row(row))
+
+
+def test_validate_requires_reason_for_unsupported(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["measurements"]["prefill"]["524288"] = {"status": "unsupported"}
+    assert any("without a recorded reason" in e for e in spark.validate_row(row))
+
+
+def test_validate_rejects_measured_depth_without_ttft(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["measurements"]["prefill"]["8192"]["cold"]["ttft_s"] = None
+    assert any("ttft_s" in e for e in spark.validate_row(row))
+
+
+def test_validate_long_decode_needs_tokens(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576,
+                       long_decode={"131072": {"status": "measured", "extension": True}})
+    assert any("long_decode" in e for e in spark.validate_row(row))
+    row["measurements"]["long_decode"]["131072"]["tokens_s"] = 40.0
+    assert spark.validate_row(row) == []
+
+
+def test_validate_rejects_bad_schema_and_flags(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["schema"] = "benchlab.v1"
+    row["comparability"]["flags"] = "chat_only_portable"
+    row["comparability"]["suite_version"] = "bitwidth-suite-v0"
+    errs = spark.validate_row(row)
+    assert any("schema must be bitwidth-lb.v1" in e for e in errs)
+    assert any("flags must be a list" in e for e in errs)
+    assert any("comparability.suite_version" in e for e in errs)
+
+
+def test_comparability_flags_are_separate_from_suite_version(tmp_path):
+    doc = base_doc()
+    doc["portable"] = True
+    doc["effort"] = "xhigh"
+    doc["lanes"]["fidelity"] = {"supported": False, "reason": "no prompt logprobs"}
+    doc["errors"] = {"quality": "harness blew up"}
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=1_048_576)
+    f = row["comparability"]["flags"]
+    assert "chat_only_portable" in f and "effort:xhigh" in f
+    assert "fidelity_unsupported" in f and "lane_error:quality" in f
+    # the suite version never carries any of that: it stays a plain version label
+    assert row["suite_version"] == "bitwidth-suite-v2"
+    assert row["comparability"]["protocol_version"] == 2
+
+
+# ---------------------------------------------------------------- harness launch
+
+
+def test_spark_argv_uses_their_cli_unchanged(tmp_path):
+    argv = spark.spark_argv("http://127.0.0.1:9", "mock-model", tmp_path / "appliance.json", tmp_path / "out",
+                            lanes=("decode", "prefill"), comparison_id="cmp", effort="low",
+                            portable=True, trial="abc")
+    joined = " ".join(map(str, argv))
+    assert "run.py" in joined and "--base-url http://127.0.0.1:9" in joined
+    assert "--lanes decode prefill" in joined and "--portable" in joined and "--trial abc" in joined
+    assert "--metadata" in joined and "--out" in joined and "--comparison-id cmp" in joined
+
+
+def test_run_spark_refuses_unknown_lane_and_existing_dir(tmp_path):
+    with pytest.raises(BenchFailure):
+        spark.run_spark(base_url="http://127.0.0.1:9", model="m", metadata=Path("a.json"),
+                        out=tmp_path, lanes=("bogus",))
+    (tmp_path / "exists").mkdir()
+    with pytest.raises(BenchFailure) as e:
+        spark.run_spark(base_url="http://127.0.0.1:9", model="m", metadata=Path("a.json"),
+                        out=tmp_path / "exists")
+    assert "already exists" in str(e.value)
+
+
+# ---------------------------------------------------------------- our long-decode lane
+
+
+def test_long_decode_records_unsupported_above_served_context():
+    with MockEndpoint() as srv:
+        out = spark.run_long_decode(srv.url, "mock-model", 262_144, depths=(131_072, 1_048_576))
+    assert out["131072"]["status"] == "measured"
+    assert out["131072"]["tokens_s"] and out["131072"]["ttft_s"] is not None
+    assert out["131072"]["extension"] is True
+    assert out["1048576"]["status"] == "unsupported" and "exceeds served context" in out["1048576"]["reason"]
+
+
+def test_long_decode_against_mock_endpoint_is_measured():
+    with MockEndpoint() as srv:
+        out = spark.run_long_decode(srv.url, "mock-model", 1_048_576, depths=(131_072,), rounds=2)
+    row = out["131072"]
+    assert row["status"] == "measured" and row["rounds"] == 2 and len(row["runs"]) == 2
+    assert row["prompt_mode"] in ("token_ids", "text")
+    assert all(r["completion_tokens"] == spark.LONG_DECODE_TOKENS for r in row["runs"])
+
+
+def test_long_decode_survives_a_broken_server():
+    # a loopback port with nothing listening: the lane records an error, it never crashes
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+    out = spark.run_long_decode(f"http://127.0.0.1:{dead_port}", "mock-model",
+                                1_048_576, depths=(131_072,), rounds=1, timeout_s=2)
+    assert out["131072"]["status"] == "error" and out["131072"]["reason"]
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def test_cli_dry_run_prints_plan_and_sends_nothing(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps(MOCK_APPLIANCE))
+    code = cli.main(["spark-run", "--base-url", "http://127.0.0.1:9", "--model", "mock-model",
+                     "--metadata", str(ap), "--out-dir", str(tmp_path / "never"), "--dry-run"])
+    assert code == 0
+    out = capsys.readouterr().out
+    doc = json.loads(out)
+    assert doc["harness"]["sha"] == spark.PINNED_SHA
+    assert doc["plan"]["lanes"]["prefill"]["depths"]["524288"]["status"] == "planned"
+    assert not (tmp_path / "never").exists()
+    assert "run.py" in " ".join(doc["would_run"])
+
+
+def test_cli_refuses_real_run_below_minimum_context(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps({**MOCK_APPLIANCE, "context_limit": 131_072}))
+    code = cli.main(["spark-run", "--base-url", "http://127.0.0.1:9", "--model", "mock-model",
+                     "--metadata", str(ap), "--out-dir", str(tmp_path / "nope")])
+    assert code == 2
+    assert "below the required minimum" in capsys.readouterr().err
+    assert not (tmp_path / "nope").exists()
+
+
+def test_cli_spark_ingest_writes_a_row(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    d = make_run_dir(tmp_path)
+    row_path = tmp_path / "row.json"
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576", "--max-num-seqs", "4",
+                     "--channel", "community", "--submitter", "someone-else", "--row", str(row_path)])
+    assert code == 0, capsys.readouterr().err
+    row = json.loads(row_path.read_text())
+    assert row["provenance"]["submitter"]["name"] == "someone-else"
+    assert row["provenance"]["channel"] == "community" and row["provenance"]["trust"] == "community"
+    assert spark.validate_row(row) == []
+
+
+def test_cli_community_ingest_requires_submitter(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    d = make_run_dir(tmp_path)
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576"])
+    assert code == 2
+    assert "--submitter is required" in capsys.readouterr().err
+
+
+def test_cli_ingest_fails_closed_on_tampered_sums(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    d = make_run_dir(tmp_path)
+    (d / "CARD.md").write_text("# tampered\n")
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576", "--submitter", "someone",
+                     "--row", str(tmp_path / "r.json")])
+    assert code == 5
+    assert "SHA256SUMS did not verify" in capsys.readouterr().err
+    # and it can still be imported, explicitly, with the failure recorded in the row
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576", "--submitter", "someone",
+                     "--allow-unverified-sums", "--row", str(tmp_path / "r2.json")])
+    assert code == 0
+    assert json.loads((tmp_path / "r2.json").read_text())["raw"]["sha256sums"]["verified"] is False
+
+
+def test_cli_lb_validate_reports_bad_rows(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    good = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    p = tmp_path / "good.json"
+    p.write_text(json.dumps(good))
+    assert cli.main(["lb-validate", str(p)]) == 0
+    assert "ok (sparkmodelbench, bitwidth-suite-v2, lab)" in capsys.readouterr().out
+    bad = json.loads(json.dumps(good))
+    bad["metadata"]["serving"]["served_context"] = 8192
+    del bad["provenance"]["submitter"]
+    p2 = tmp_path / "bad.json"
+    p2.write_text(json.dumps(bad))
+    assert cli.main(["lb-validate", str(p2)]) == 1
+    err = capsys.readouterr()
+    assert "INVALID" in err.out and "submitter" in err.out

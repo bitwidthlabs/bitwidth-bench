@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitwidth-bench"
-version = "0.2.0"
-description = "Run the bitwidth.ai community llama.cpp benchmark suite and submit results."
+version = "1.0.0"
+description = "Bitwidth.AI model benchmark suite: SparkModelBench (RigMark) lanes plus the community llama.cpp runner, with leaderboard rows in bitwidth-lb.v1 format."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"

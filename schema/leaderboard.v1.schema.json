@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bitwidth.ai/schema/leaderboard.v1.json",
+  "title": "bitwidth-lb.v1",
+  "description": "One row of the Bitwidth.AI model benchmark leaderboard. Accepts (a) our own runs and (b) outside submissions in SparkModelBench result.json format, imported by `bitwidth-bench spark-ingest`. Comparability lives in comparability.flags and is never folded into suite_version, so a suite-v0/v1 llama.cpp number, a published SparkModelBench number and a Bitwidth-extended long-context number can sit in the same table without being silently ranked against each other. Old results keep the suite version they were measured under.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "row_id", "kind", "suite_version", "recorded_at", "provenance", "metadata", "measurements", "comparability", "raw"],
+  "properties": {
+    "schema": {"const": "bitwidth-lb.v1"},
+    "row_id": {"type": "string", "pattern": "^lb-[0-9a-f]{16}$", "description": "Deterministic over kind + model id + harness sha + trial + result.json sha256, so re-importing the same bundle does not create a second row."},
+    "kind": {"enum": ["sparkmodelbench", "bitwidth-suite"], "description": "sparkmodelbench = a run of the pinned Enntity harness (ours or theirs). bitwidth-suite = one of our own tests they do not cover (e.g. the llama-bench suite-v0/v1 records)."},
+    "suite_version": {"enum": ["bitwidth-suite-v0", "bitwidth-suite-v1", "bitwidth-suite-v2"], "description": "Which frozen protocol produced this row. v2 is SparkModelBench protocol v2 as the core suite. Never encodes how clean a run was: that is comparability.flags."},
+    "recorded_at": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "submitter", "trust"],
+      "properties": {
+        "channel": {"enum": ["lab", "community", "import"], "description": "lab = run by Bitwidth on our own hardware. community = submitted by someone else. import = migrated from another leaderboard or a published bundle."},
+        "submitter": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1, "description": "Who stands behind this row. Required for community and import rows."},
+            "kind": {"enum": ["lab", "community", "org"]},
+            "contact": {"type": ["string", "null"]},
+            "source_url": {"type": ["string", "null"], "description": "Link to their published run, PR or recipe."}
+          }
+        },
+        "trust": {"enum": ["bitwidth-verified", "community", "unverified"], "description": "bitwidth-verified only for rows we reproduced or watched run."},
+        "notes": {"type": ["string", "null"]}
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "model", "serving"],
+      "properties": {
+        "harness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "upstream_sha", "pinned_sha", "protocol_version", "upstreams", "runner_version"],
+          "properties": {
+            "name": {"const": "sparkmodelbench"},
+            "upstream_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The commit of Enntity/sparkmodelbench that actually ran (their result.json 'suite' field). Must equal pinned_sha for an accepted row."},
+            "pinned_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The commit vendored as our submodule."},
+            "upstream_url": {"type": "string"},
+            "license": {"type": "string", "description": "AGPL-3.0-only for the harness; RigMark and RigMark Quality inside it are MIT."},
+            "protocol_version": {"type": "integer", "description": "Their protocol.json version. Suite comparability: v1 and v2 numbers are not the same test."},
+            "upstreams": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["rigmark", "rigmark-quality"],
+              "properties": {
+                "rigmark": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                "rigmark-quality": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+              },
+              "description": "Alex Ellis / OpenFaaS Ltd projects, MIT, pinned as their nested submodules."
+            },
+            "runner_version": {"type": "string", "description": "bitwidth-bench/<version> that ingested the row."}
+          }
+        },
+        "model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id"],
+          "properties": {
+            "id": {"type": "string", "minLength": 1, "description": "Served model id used in requests."},
+            "repo": {"type": ["string", "null"]},
+            "revision": {"type": ["string", "null"], "description": "Immutable commit, digest or local fingerprint."},
+            "quantisation": {"type": ["string", "null"]},
+            "kv_cache_dtype": {"type": ["string", "null"]},
+            "drafter": {"type": ["string", "null"], "description": "Speculative decoding method, draft depth and sampling, or none."}
+          }
+        },
+        "serving": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["served_context"],
+          "properties": {
+            "engine": {"type": ["string", "null"], "description": "Name and exact version/commit."},
+            "image_digest": {"type": ["string", "null"]},
+            "hardware": {"type": ["string", "null"]},
+            "topology": {"type": ["string", "null"], "description": "TP size and physical/network topology."},
+            "link_speed": {"type": ["string", "null"]},
+            "scheduler": {"type": ["string", "null"], "description": "Their free-text scheduler description."},
+            "competing_traffic": {"type": ["string", "null"], "description": "none, or every co-tenant. Never assume a quiet machine."},
+            "served_context": {"type": ["integer", "null"], "minimum": 1, "description": "Wes's rule: >= 262144 for a real sparkmodelbench run. Recorded on every row."},
+            "max_num_seqs": {"type": ["integer", "null"], "minimum": 1, "description": "Max concurrent sequences. Required for any concurrency comparison: a C8 number from a server capped at 4 is a queue, not a throughput result."},
+            "portable": {"type": "boolean", "description": "Chat-only mode: exact token-ID prefill and prompt logprobs are unavailable."},
+            "effort": {"type": ["string", "null"], "enum": ["low", "medium", "xhigh", "default", null]}
+          }
+        },
+        "trial": {"type": ["string", "null"], "description": "Their shared text salt. Two contenders match only with the same trial and comparison_id."},
+        "comparison_id": {"type": ["string", "null"]},
+        "requested": {"type": ["array", "null"], "items": {"type": "string"}}
+      }
+    },
+    "measurements": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "decode": {"type": "object", "description": "RigMark decode, per workload (code/prose/structured): median tok/s, time to last output, completion gate.", "additionalProperties": {"type": "object", "additionalProperties": false, "properties": {"tokens_s": {"type": ["number", "null"]}, "last_s": {"type": ["number", "null"]}, "gate": {"type": ["object", "null"]}, "output_tokens_median": {"type": ["number", "null"]}}}},
+        "prefill": {"type": "object", "description": "Keyed by token depth. A depth is never absent: it is either measured or unsupported with a reason.", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status"], "properties": {"status": {"enum": ["measured", "planned", "unsupported", "skipped", "error"]}, "reason": {"type": ["string", "null"]}, "extension": {"type": "boolean", "description": "true = a Bitwidth depth outside their protocol.json, not a published SparkModelBench number."}, "cold": {"type": ["object", "null"], "properties": {"ttft_s": {"type": ["number", "null"]}, "tokens_s": {"type": ["number", "null"]}, "cached_tokens_median": {"type": ["number", "null"]}}}, "warm_replay": {"type": ["object", "null"], "properties": {"ttft_s": {"type": ["number", "null"]}, "tokens_s": {"type": ["number", "null"]}, "cached_tokens_median": {"type": ["number", "null"]}}}, "cold_cache_evidence": {"type": ["string", "null"], "description": "cached_tokens=0 supports a cold claim; unverified says it plainly."}}}},
+        "needles": {"type": "object", "additionalProperties": false, "properties": {"passed": {"type": ["number", "null"]}, "total": {"type": ["number", "null"]}, "pass_rate": {"type": ["number", "null"]}, "wall_s": {"type": ["number", "null"]}, "depths": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status"], "properties": {"status": {"enum": ["measured", "planned", "unsupported", "skipped", "error"]}, "reason": {"type": ["string", "null"]}, "extension": {"type": "boolean"}, "passed": {"type": ["number", "null"]}, "total": {"type": ["number", "null"]}, "prompt_tokens_median": {"type": ["number", "null"]}, "wall_s": {"type": ["number", "null"]}}}}}},
+        "long_decode": {"type": "object", "description": "Bitwidth lane (LC-2): decode tok/s and TTFT AT long depth. SparkModelBench has no equivalent, so these are never ranked against their numbers.", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status"], "properties": {"status": {"enum": ["measured", "planned", "unsupported", "skipped", "error"]}, "reason": {"type": ["string", "null"]}, "extension": {"const": true}, "tokens_s": {"type": ["number", "null"]}, "ttft_s": {"type": ["number", "null"]}, "prompt_tokens_median": {"type": ["number", "null"]}, "gen_tokens": {"type": ["number", "null"]}, "rounds": {"type": ["number", "null"]}, "prompt_mode": {"type": ["string", "null"]}, "runs": {"type": ["array", "null"]}}}},
+        "c4": {"type": "object", "description": "Their staggered four-stream field guide, passed through as recorded.", "additionalProperties": true},
+        "quality": {"type": "object", "description": "RigMark Quality: per-task passed/finished/wall_s/failure/tokens.", "additionalProperties": true},
+        "fidelity": {"type": "object", "description": "Their prompt-logprob NLL. supported:false with a reason is a valid outcome, not a missing test.", "additionalProperties": true},
+        "concurrency": {"type": "object", "description": "RigMark's own 1/2/4/8 sweep, optional in their default suite.", "additionalProperties": {"type": "object", "additionalProperties": false, "properties": {"aggregate_tokens_s": {"type": ["number", "null"]}, "stream_tokens_s": {"type": ["number", "null"]}, "stream_ttft_s": {"type": ["number", "null"]}}}}
+      }
+    },
+    "comparability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flags", "suite_version"],
+      "properties": {
+        "flags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "description": "How it was measured, kept separate from suite_version. Known flags: chat_only_portable, effort:<x>, prefill_skipped:<depth>, needles_skipped:<depth>, fidelity_unsupported, lane_error:<lane>, concurrency_not_run, bitwidth_extended_depths, bitwidth_long_decode_lane."},
+        "suite_version": {"type": "string", "description": "Must equal the row's suite_version. Rank only within one suite_version AND an empty (or matching) flag set."},
+        "protocol_version": {"type": ["integer", "null"]}
+      }
+    },
+    "raw": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256sums", "result_json_sha256", "files"],
+      "properties": {
+        "dir": {"type": ["string", "null"]},
+        "sha256sums": {"type": "object", "additionalProperties": false, "required": ["verified"], "properties": {"verified": {"type": "boolean"}, "reason": {"type": ["string", "null"]}, "checked": {"type": "integer"}, "bad": {"type": "array", "items": {"type": "string"}}}, "description": "Their SHA256SUMS, actually checked at import. A false verified is a review flag, never a silent pass."},
+        "result_json_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "card_md_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "files": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": ["integer", "null"]}}}},
+        "retention": {"type": ["string", "null"]}
+      }
+    },
+    "errors": {"type": "object", "description": "Harness-level lane errors as reported by their run.py. A model failing a task is an outcome, not an error.", "additionalProperties": {"type": "string"}}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "sparkmodelbench"}}, "required": ["kind"]},
+      "then": {
+        "properties": {
+          "metadata": {"properties": {"serving": {"properties": {"served_context": {"type": "integer", "minimum": 262144}}, "required": ["served_context"]}}, "required": ["serving"]},
+          "provenance": {"properties": {"submitter": {"type": "object"}}}
+        }
+      }
+    }
+  ]
+}
