@@ -7,7 +7,7 @@ RigMark protocol is now the measurement of record (`bitwidth-suite-v2`); our lla
 are dropped from the core suite and our multi-stream lane survives as a separately labeled
 suite. Decision record: [`REPLACE-VS-IMPROVE.md`](REPLACE-VS-IMPROVE.md). License position:
 [`docs/LICENSE-SPARK.md`](docs/LICENSE-SPARK.md). Row contract:
-[`docs/LEADERBOARD-IMPORT.md`](docs/LICENSE-LEADERBOARD-IMPORT.md).
+[`docs/LEADERBOARD-IMPORT.md`](docs/LEADERBOARD-IMPORT.md).
 
 - **Vendored harness.** `vendor/sparkmodelbench` is a pinned Git submodule at
   `a90736ba4becf1ef35970f0a2232881c162776ad` (Enntity Labs, AGPL-3.0-only), with their nested

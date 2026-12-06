@@ -67,10 +67,12 @@ quietly come from a modified or drifted tool.
 
 - `raw.result_json_sha256`, `raw.card_md_sha256`, and `raw.files[]` (`path`, `sha256`, `bytes`)
   for every file in the run directory
-- `raw.sha256sums` — their own `SHA256SUMS`, **actually checked** at import
-  (`verify_sums()`). `verified: false` with a `reason` and the list of `bad` entries is recorded,
-  and `spark-ingest` exits 5 unless you pass `--allow-unverified-sums`. A tampered bundle can
-  still be imported, but it is imported *labeled*, never silently accepted.
+- `raw.sha256sums` — their own `SHA256SUMS`, **checked fail-closed** at import
+  (`verify_sums()`). A bundle verifies only if `SHA256SUMS` lists at least one file, every
+  listed path stays inside the run directory (no absolute paths, no `..`), every file on disk
+  is listed (except `SHA256SUMS` itself), and every digest matches. `verified: false` with a `reason` and the list of `bad`
+  entries is recorded, and `spark-ingest` exits 5 unless you pass `--allow-unverified-sums`.
+  A tampered bundle can still be imported, but it is imported *labeled*, never silently accepted.
 - `raw.retention` — keep `result.json`, `CARD.md` and `SHA256SUMS` beside the row.
 
 `row_id` is deterministic over `kind | model id | harness sha | trial | result.json sha256`, so

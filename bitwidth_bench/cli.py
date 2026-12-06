@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -695,6 +696,19 @@ def main(argv: list[str] | None = None) -> int:
     except BenchFailure as e:
         _err(str(e))
         return e.code
+    except json.JSONDecodeError as e:
+        _err(f"invalid JSON: {e}")
+        return 2
+    except FileNotFoundError as e:
+        _err(f"file not found: {e.filename or e}")
+        return 2
+    except AttributeError as e:
+        _err(f"unexpected data shape (missing field: {e}): a file the command reads is not in the "
+             "format this version expects")
+        return 2
+    except subprocess.TimeoutExpired as e:
+        _err(f"timed out after {e.timeout}s: {e.cmd if isinstance(e.cmd, str) else 'subprocess'}")
+        return 124
 
 
 if __name__ == "__main__":  # pragma: no cover

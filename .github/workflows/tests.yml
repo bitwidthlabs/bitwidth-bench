@@ -9,10 +9,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # submodules: recursive — the pin tests and the spark lane need the vendored
+      # SparkModelBench checkout (vendor/sparkmodelbench + nested RigMark pins).
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # Includes the suite-v0.json pinned-hash check (same hash as the API repo),
-      # the redaction timing budget and the https/no-redirect checks.
-      - run: python -m unittest discover -s tests -v
+      - run: python -m pip install -e .[test]
+      # pytest, not unittest: tests/test_spark_lane.py (40 tests) uses pytest-only
+      # fixtures and is invisible to unittest's collector.
+      - run: python -m pytest tests -q

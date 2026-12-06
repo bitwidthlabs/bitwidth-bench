@@ -88,7 +88,7 @@ larger files may not fit in 24 GB of VRAM.
 ## Use
 
 ```bash
-pip install "bitwidth-bench @ git+https://github.com/bitwidthlabs/bitwidth-bench@v1.0.0"
+pip install "bitwidth-bench @ git+https://github.com/bitwidthlabs/bitwidth-bench@main"
 # or, from a local clone: pip install .
 # or: python3 -m bitwidth_bench ...
 bitwidth-bench run --suite bitwidth-suite-v0 --model qwen3.5-9b-q4_k_m --download --out result.json
@@ -184,10 +184,13 @@ pinned. Full obligations and compliance status: [`docs/LICENSE-SPARK.md`](docs/L
 ## Tests
 
 ```bash
-python3 -m pytest tests -q          # or: python3 -m unittest discover -s tests
+pip install -e .[test]
+python3 -m pytest tests -q
 ```
 
-88 tests, all offline: no GPU, no model download, no outbound network. The spark lanes run
+88 tests, all offline: no GPU, no model download, no outbound network. The suite runs on
+pytest (the spark-lane tests use pytest-only fixtures); `unittest` collects only the
+llama.cpp-runner tests and is not an equivalent runner. The spark lanes run
 against `tests/mock_endpoint.py`, a loopback-only stdlib server that returns fixed placeholders,
 so nothing produced by the suite tests can ever be mistaken for a measurement. The vendored
 submodule must be checked out (`git submodule update --init --recursive`) for the pin tests.

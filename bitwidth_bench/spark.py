@@ -300,24 +300,46 @@ def sha256_file(path: Path) -> str:
 
 
 def verify_sums(out_dir: Path) -> dict[str, Any]:
-    """Check their SHA256SUMS against the files on disk. Missing/mismatched never guessed."""
-    d = Path(out_dir)
+    """Check their SHA256SUMS against the files on disk. Fail closed.
+
+    A bundle is verified only if: SHA256SUMS exists and lists at least one file;
+    every listed path resolves to a regular file *inside* out_dir (no absolute
+    paths, no ``..`` escape); every file actually on disk is listed (an unlisted
+    file is a tampered or incomplete bundle — SHA256SUMS itself is exempt, it
+    cannot list itself); and every digest matches.
+    """
+    d = Path(out_dir).resolve()
     sums = d / "SHA256SUMS"
     if not sums.is_file():
         return {"verified": False, "reason": "SHA256SUMS missing", "checked": 0, "bad": []}
     checked, bad = 0, []
+    listed: set[Path] = set()
     for line in sums.read_text().splitlines():
         m = re.match(r"([0-9a-f]{64})\s+\*?(.+)$", line.strip())
         if not m:
             bad.append("unparsable line: " + line[:80])
             continue
-        digest, rel = m.group(1), m.group(2)
-        f = d / rel
+        digest, rel = m.group(1), m.group(2).strip()
         checked += 1
+        # Path containment: the listed path must stay inside out_dir.
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            bad.append(f"{rel}: path escapes the run directory")
+            continue
+        f = (d / rel).resolve()
+        if d not in f.parents and f != d:
+            bad.append(f"{rel}: path escapes the run directory")
+            continue
+        listed.add(f)
         if not f.is_file():
             bad.append(f"{rel}: missing")
         elif sha256_file(f) != digest:
             bad.append(f"{rel}: sha256 mismatch")
+    if not listed and not bad:
+        bad.append("SHA256SUMS lists no files")
+    # Every file on disk must be accounted for in the sums file.
+    on_disk = {f.resolve() for f in d.rglob("*") if f.is_file() and f.name != "SHA256SUMS"}
+    for f in sorted(on_disk - listed):
+        bad.append(f"{f.relative_to(d)}: not listed in SHA256SUMS")
     return {"verified": not bad, "reason": None if not bad else "; ".join(bad)[:400],
             "checked": checked, "bad": bad}
 

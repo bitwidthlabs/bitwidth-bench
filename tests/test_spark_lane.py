@@ -223,6 +223,31 @@ def test_ingest_detects_tampered_sums(tmp_path):
     assert "CARD.md" in row["raw"]["sha256sums"]["reason"]
 
 
+def test_verify_sums_empty_file_fails_closed(tmp_path):
+    d = make_run_dir(tmp_path)
+    (d / "SHA256SUMS").write_text("")
+    r = spark.verify_sums(d)
+    assert r["verified"] is False
+    assert any("no files" in b for b in r["bad"])
+
+
+def test_verify_sums_path_escape_fails_closed(tmp_path):
+    d = make_run_dir(tmp_path)
+    (d / "SHA256SUMS").write_text(
+        "0" * 64 + "  /etc/hostname\n" + "0" * 64 + "  ../outside.json\n")
+    r = spark.verify_sums(d)
+    assert r["verified"] is False
+    assert any("escapes" in b for b in r["bad"])
+
+
+def test_verify_sums_unlisted_file_fails_closed(tmp_path):
+    d = make_run_dir(tmp_path)
+    (d / "extra.json").write_text("{}\n")  # on disk but not in SHA256SUMS
+    r = spark.verify_sums(d)
+    assert r["verified"] is False
+    assert any("not listed" in b for b in r["bad"])
+
+
 def test_ingest_requires_result_json(tmp_path):
     empty = tmp_path / "nothing"
     empty.mkdir()
@@ -447,6 +472,18 @@ def test_cli_ingest_fails_closed_on_tampered_sums(tmp_path, capsys):
                      "--allow-unverified-sums", "--row", str(tmp_path / "r2.json")])
     assert code == 0
     assert json.loads((tmp_path / "r2.json").read_text())["raw"]["sha256sums"]["verified"] is False
+
+
+def test_cli_main_catches_unexpected_errors(tmp_path, capsys, monkeypatch):
+    from bitwidth_bench import cli
+
+    def boom(*_a, **_kw):
+        raise FileNotFoundError("appliance.json")
+
+    monkeypatch.setattr(cli.spark, "check_pin", boom)
+    code = cli.main(["spark-ingest", str(tmp_path), "--served-context", "1048576"])
+    assert code == 2
+    assert "file not found" in capsys.readouterr().err
 
 
 def test_cli_lb_validate_reports_bad_rows(tmp_path, capsys):
