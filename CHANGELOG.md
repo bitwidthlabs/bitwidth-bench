@@ -30,7 +30,8 @@ suite. Decision record: [`REPLACE-VS-IMPROVE.md`](REPLACE-VS-IMPROVE.md). Licens
   a new `long_decode` lane (decode tok/s and TTFT at 128K/256K/512K/1M, the LC-2 fold-in).
   Anything outside their `protocol.json` carries `extension: true` and a
   `bitwidth_extended_depths` / `bitwidth_long_decode_lane` comparability flag.
-- **Context rule enforced.** A real `spark-run` refuses to start below 262,144 served context,
+- **Context rule enforced.** A real `spark-run` refuses to start below 264,192 served context
+  (`recommended_context()`, which includes the 256K extension needle depth: 262,144 + 2,048),
   and `validate_row` refuses to import such a row. Lengths above the served max are recorded as
   `unsupported` with a reason, never omitted or estimated. `max_num_seqs` is recorded beside the
   served context on every row (`max_num_seqs_unknown` when absent).

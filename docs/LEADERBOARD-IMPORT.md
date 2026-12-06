@@ -82,13 +82,15 @@ re-importing the same bundle updates one row instead of creating duplicates.
 
 `metadata.serving` records the conditions, and two of them are enforced:
 
-- **`served_context`** — Wes's rule: a `sparkmodelbench` row must record ≥ **262,144**, or
+- **`served_context`** — Wes's rule: a `sparkmodelbench` row must record ≥ **264,192**, or
   `validate_row()` rejects it. `spark-run` refuses to *start* a real run below that (exit 2);
-  `--dry-run` prints the plan. Note that RigMark checks `depth + 8` (prefill) and
-  `depth + 2048` (their needles `max_tokens`) against the limit, so serving at exactly 262,144
-  silently skips the 256K prefill depth — `recommended_context()` returns **262,152** for a
-  full-protocol run of *their* depths. Our extension depths need more headroom again: the 256K
-  needle depth needs ≥ 264,192 and `long_decode` at 256K needs ≥ 262,272.
+  `--dry-run` prints the plan. RigMark checks `depth + 8` (prefill) and `depth + 2048`
+  (their needles `max_tokens`) against the limit, so serving at exactly 262,144 silently
+  skips the 256K prefill depth and exactly 262,152 skips the 256K extension needle depth —
+  `recommended_context()` returns **264,192** (262,144 + 2,048) for a full-protocol run
+  including our 256K extension needle depth. The 512K/1M extension depths need more
+  headroom again (≥ 526,336 and ≥ 1,050,624) and are recorded `unsupported` on a server
+  that cannot serve them.
 - **`max_num_seqs`** — recorded beside the served context on every row. Missing →
   `max_num_seqs_unknown`, and the row is not usable for scheduling comparisons.
 
@@ -140,7 +142,7 @@ their-run/
 ```bash
 git submodule update --init --recursive          # the pinned harness, or lb-validate won't accept the row
 bitwidth-bench spark-ingest their-run \
-    --served-context 262144 --max-num-seqs 8 \
+    --served-context 264192 --max-num-seqs 8 \
     --channel community --submitter their-handle \
     --submitter-contact @them --submitter-url https://github.com/them/runs/1 \
     --description "vLLM 0.x, 256K ctx, single 5090" \

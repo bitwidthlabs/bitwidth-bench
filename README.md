@@ -18,9 +18,9 @@ AGPL-3.0 submodule we never edit. Python 3.9+ for the runner, no dependencies.
 ```bash
 git submodule update --init --recursive      # vendor/sparkmodelbench @ a90736ba + RigMark pins
 bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME \
-    --metadata appliance.json --served-context 262152 --max-num-seqs 8 \
+    --metadata appliance.json --served-context 264192 --max-num-seqs 8 \
     --out-dir runs/qwen-256k --row runs/qwen-256k.row.json --long-decode
-bitwidth-bench spark-ingest their-run --served-context 262152 --max-num-seqs 8 \
+bitwidth-bench spark-ingest their-run --served-context 264192 --max-num-seqs 8 \
     --channel community --submitter their-handle --row their-run.row.json
 bitwidth-bench lb-validate runs/qwen-256k.row.json
 ```
@@ -30,14 +30,16 @@ bitwidth-bench lb-validate runs/qwen-256k.row.json
   raw files are kept as produced; we never rewrite them.
 - `spark-ingest` accepts an outside submission in the same format, with provenance
   (`--channel`, `--submitter`, `--submitter-contact`, `--submitter-url`).
-- **Context rule:** a real run refuses to start below **262,152** served context
+- **Context rule:** a real run refuses to start below **264,192** served context
   (`recommended_context()`), and a row below it fails validation. RigMark checks `depth + 8`
   for prefill and `depth + 2048` for needles against the limit, so exactly 262,144 would
-  silently skip the 256K prefill depth — the gate is the recommended context, not the old
-  262,144 floor. Any depth above the served max is recorded as `unsupported` with a reason.
-  Our 512K/1M extension depths need more headroom again (≥ 264,192 for needles at 256K,
-  ≥ 262,272 for `long_decode` at 256K). `--dry-run` prints the pin, the plan and the exact
-  command, and sends nothing.
+  silently skip the 256K prefill depth and exactly 262,152 would skip the 256K extension
+  needle depth — the gate is the recommended context (264,192), not the old 262,144 floor.
+  Any depth above the served max is recorded as `unsupported` with a reason. The 512K/1M
+  extension depths need more headroom again (≥ 526,336 for needles at 512K,
+  ≥ 1,050,624 for needles at 1M) and are recorded `unsupported` on a server that cannot
+  serve them. `--dry-run` prints the pin, the plan and the exact command, and sends
+  nothing.
 - Lanes: `decode,prefill,c4,quality,needles,fidelity` by default; name `concurrency` for
   RigMark's 1/2/4/8 sweep. `--long-decode` adds our lane (decode tok/s and TTFT at
   128K/256K/512K/1M) — Bitwidth's, flagged as an extension, as are prefill 512K/1M and needles

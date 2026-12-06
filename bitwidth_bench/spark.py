@@ -229,26 +229,37 @@ def build_plan(served_context: int | None, *, lanes: tuple[str, ...] = DEFAULT_L
 
 
 def recommended_context(prot: dict[str, Any] | None = None) -> int:
-    """Smallest served context that runs every depth in *their* protocol.
+    """Smallest served context that runs every depth in *their* protocol AND our 256K
+    extension needle depth.
 
     RigMark checks depth + 8 for prefill and depth + max_tokens (2048) for needles, so a
-    server at exactly Wes's 262,144 minimum silently skips the 256K prefill depth. Serve
-    at or above this number when the whole published protocol must actually run.
+    server at exactly Wes's 262,144 minimum silently skips the 256K prefill depth. The
+    256K extension needle depth (the smallest in EXT_NEEDLE_DEPTHS) needs
+    depth + max_tokens = 264,192. The gate protects the headline 256K extension depth;
+    the 512K/1M extension depths need more headroom and are recorded as unsupported
+    (with a reason) on a server that cannot serve them, never silently dropped.
     """
     p = prot or {}
     pre = [int(d) for d in p.get("prefill_depths") or BASE_PREFILL_DEPTHS]
     nd = [int(x["depth"]) for x in (p.get("needles") or {}).get("depths") or []] or list(BASE_NEEDLE_DEPTHS)
     reserve_nd = int((p.get("needles") or {}).get("max_tokens", 2048))
-    return max(max(pre) + PREFILL_RESERVE, max(nd) + reserve_nd, MIN_SERVED_CONTEXT)
+    # The gate protects the 256K extension needle depth (the smallest in
+    # EXT_NEEDLE_DEPTHS), not the 1M one: a 256K server must be able to run the
+    # headline extension depth, and the 512K/1M depths are recorded unsupported.
+    ext_nd = min(EXT_NEEDLE_DEPTHS) if EXT_NEEDLE_DEPTHS else 0
+    return max(max(pre) + PREFILL_RESERVE, max(nd) + reserve_nd, ext_nd + reserve_nd, MIN_SERVED_CONTEXT)
 
 
 def enforce_context_rule(served_context: int | None, *, dry_run: bool = False,
                          prot: dict[str, Any] | None = None) -> None:
     """Wes's rule: no real run below the recommended context. A dry run may proceed.
 
-    The gate is recommended_context() (= 262,152 for protocol v2), not MIN_SERVED_CONTEXT
-    (262,144): RigMark checks depth + 8 for prefill and depth + max_tokens for needles, so
-    a server at exactly 262,144 silently drops the 256K prefill and 256K needles depths.
+    The gate is recommended_context() (= 264,192 for protocol v2, which includes the
+    256K extension needle depth), not MIN_SERVED_CONTEXT (262,144): RigMark checks
+    depth + 8 for prefill and depth + max_tokens for needles, so a server at exactly
+    262,144 silently drops the 256K prefill and 256K needles depths. The 512K/1M
+    extension depths need more headroom and are recorded as unsupported on a server
+    that cannot serve them, never silently dropped.
     """
     if dry_run:
         return
@@ -259,10 +270,12 @@ def enforce_context_rule(served_context: int | None, *, dry_run: bool = False,
     if served_context < rec:
         raise BenchFailure(
             f"served context {served_context} is below the required minimum {rec}. "
-            "Refusing to start a real run: the 256K prefill and 256K needles depths would be "
-            "silently skipped (RigMark checks depth + reserve against the context limit). "
-            f"Re-serve the model at >= {rec} (e.g. --ctx-size {rec} / --max-model-len {rec}), "
-            "or use --dry-run to see the plan.", 2)
+            "Refusing to start a real run: the 256K prefill, 256K needles and 256K extension "
+            "needle depths would be silently skipped (RigMark checks depth + reserve against "
+            f"the context limit). Re-serve the model at >= {rec} "
+            f"(e.g. --ctx-size {rec} / --max-model-len {rec}), or use --dry-run to see the "
+            "plan. The 512K/1M extension depths need more headroom and are recorded as "
+            "unsupported on a server that cannot serve them.", 2)
 
 
 # ---------------------------------------------------------------- run their harness
@@ -359,12 +372,42 @@ def verify_sums(out_dir: Path) -> dict[str, Any]:
             bad.append(f"{rel}: sha256 mismatch")
     if not listed and not bad:
         bad.append("SHA256SUMS lists no files")
-    # Every file on disk must be accounted for in the sums file.
+    # Every file on disk must be accounted for in the sums file. A symlink whose
+    # target escapes the run directory is rejected (B3 containment); the relative
+    # path is computed containment-safely so a bad entry never raises.
     on_disk = {f.resolve() for f in d.rglob("*") if f.is_file() and f.name != "SHA256SUMS"}
     for f in sorted(on_disk - listed):
-        bad.append(f"{f.relative_to(d)}: not listed in SHA256SUMS")
+        if f.is_symlink() or d not in f.parents:
+            bad.append(f"{_safe_rel(f, d)}: symlink or path escapes the run directory")
+        else:
+            bad.append(f"{_safe_rel(f, d)}: not listed in SHA256SUMS")
     return {"verified": not bad, "reason": None if not bad else "; ".join(bad)[:400],
             "checked": checked, "bad": bad}
+
+
+def append_to_sums(out_dir: Path, rel: str) -> None:
+    """Append a file's sha256 line to the bundle's SHA256SUMS (idempotent).
+
+    Used when a Bitwidth-labelled file (bitwidth-extended-depths.json) is added to
+    the run directory after their run.py wrote the sums: the proof must still cover
+    every file on disk, so the new file is listed and the bundle stays re-ingestable.
+    Their result.json is never touched.
+    """
+    d = Path(out_dir)
+    f = d / rel
+    line = f"{sha256_file(f)}  {rel}\n"
+    sums = d / "SHA256SUMS"
+    existing = sums.read_text().splitlines() if sums.is_file() else []
+    if not any(l.strip().endswith(rel) for l in existing):
+        sums.write_text("".join(l + "\n" for l in existing) + line)
+
+
+def _safe_rel(f: Path, d: Path) -> str:
+    """Relative path that never raises, even when f escapes d."""
+    try:
+        return str(f.relative_to(d))
+    except ValueError:
+        return str(f)
 
 
 def _median(xs: list[Any]) -> float | None:
@@ -427,6 +470,41 @@ def _flatten_needles(raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def recompute_needles_headline(nd: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the needles top-level passed/total/pass_rate/wall_s from the
+    measured depths so the headline always equals the sum of what was actually run.
+
+    After the --extended-depths merge the original headline describes only the base
+    protocol run while the depths carry the extension rows; a row claiming 12/12
+    pass_rate 1.0 while the depths sum to 12/24 is self-inconsistent and must not
+    be published.
+    """
+    if not isinstance(nd, dict):
+        return nd
+    depths = nd.get("depths") or {}
+    passed = total = 0
+    wall = 0.0
+    have = False
+    for row in depths.values():
+        # A measured depth is one without a skip and with a passed/total pair.
+        if not isinstance(row, dict) or "skip" in row:
+            continue
+        p, t = row.get("passed"), row.get("total")
+        if _num(p) and _num(t):
+            passed += int(p)
+            total += int(t)
+            have = True
+        w = row.get("wall_s")
+        if _num(w):
+            wall += float(w)
+    if have:
+        nd["passed"] = passed
+        nd["total"] = total
+        nd["pass_rate"] = round(passed / total, 6) if total else None
+        nd["wall_s"] = round(wall, 4)
+    return nd
+
+
 def _flatten_decode(raw: dict[str, Any] | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for workload, row in (raw or {}).items():
@@ -452,7 +530,8 @@ def _int_or_none(v: Any) -> int | None:
 
 
 def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
-                        *, max_num_seqs: int | None = None) -> list[str]:
+                        *, max_num_seqs: int | None = None,
+                        extended: dict[str, Any] | None = None) -> list[str]:
     """Flags about *how* this was measured. Deliberately separate from the suite version,
     so a v2 row measured in chat-only portable mode is never compared to a strict one."""
     flags: list[str] = []
@@ -489,6 +568,14 @@ def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
     ext_nd = [d for d, r in ((meas.get("needles") or {}).get("depths") or {}).items()
               if isinstance(r, dict) and "skip" not in r
               and _int_or_none(d) is not None and _int_or_none(d) not in BASE_NEEDLE_DEPTHS]
+    # --extended-depths writes the measured extension rows to a separate labelled
+    # file (their result.json is never rewritten), so the flag must also be derived
+    # from that data, not only from the bundle.
+    if extended:
+        ext_pre = ext_pre or [d for d, r in (extended.get("prefill") or {}).items()
+                               if isinstance(r, dict) and "skip" not in r]
+        ext_nd = ext_nd or [d for d, r in ((extended.get("needles") or {}).get("depths") or {}).items()
+                            if isinstance(r, dict) and "skip" not in r]
     if ext_pre or ext_nd:
         flags.append("bitwidth_extended_depths")
     if pl.get("long_decode"):
@@ -529,11 +616,16 @@ def _clean_submitter(sub: dict[str, Any] | None, red: Redactor) -> dict[str, Any
 def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | None = None,
            submitter: dict[str, Any] | None = None, channel: str = "lab",
            long_decode: dict[str, Any] | None = None, plan: dict[str, Any] | None = None,
-           notes: str | None = None) -> dict[str, Any]:
+           notes: str | None = None, extended: dict[str, Any] | None = None) -> dict[str, Any]:
     """Turn a SparkModelBench run directory into a bitwidth-lb.v1 row.
 
     Works for our own runs and for outside submissions that arrive in their format.
     Raw files are kept as produced; nothing here rewrites them.
+
+    *extended* is the Bitwidth extension-depths block (bitwidth-extended-depths.json):
+    its measured prefill/needles rows are merged into the row's measurements in
+    memory, and the needles headline is recomputed from the merged depths so the
+    published pass rate always equals the sum of the measured depths.
     """
     d = Path(out_dir)
     rp = d / "result.json"
@@ -593,6 +685,18 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
     }
     if long_decode:
         measurements["long_decode"] = long_decode
+    if extended:
+        ext_pre = _flatten_prefill(extended.get("prefill"))
+        if ext_pre:
+            measurements["prefill"].update(ext_pre)
+        ext_nd = _flatten_needles(extended.get("needles"))
+        if ext_nd:
+            merged = dict(measurements.get("needles") or {})
+            merged["depths"] = {**(merged.get("depths") or {}), **(ext_nd.get("depths") or {})}
+            for k in ("passed", "total", "pass_rate", "wall_s"):
+                if k in ext_nd and k not in merged:
+                    merged[k] = ext_nd[k]
+            measurements["needles"] = recompute_needles_headline(merged)
     row = {
         "schema": ROW_SCHEMA,
         "row_id": None,
@@ -608,7 +712,8 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
         },
         "metadata": clean(meta),
         "measurements": clean(measurements),
-        "comparability": {"flags": comparability_flags(doc, plan, max_num_seqs=max_num_seqs),
+        "comparability": {"flags": comparability_flags(doc, plan, max_num_seqs=max_num_seqs,
+                                                        extended=extended),
                           "suite_version": SUITE_ID,
                           "protocol_version": (doc.get("protocol") or {}).get("version")},
         "raw": {"dir": red.text(d.name) or None, "sha256sums": clean(sums),
@@ -617,7 +722,9 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
                 "files": sorted(({"path": str(f.relative_to(d)), "sha256": sha256_file(f),
                                   "bytes": f.stat().st_size} for f in d.rglob("*") if f.is_file()),
                                 key=lambda x: x["path"]),
-                "retention": "keep result.json, CARD.md and SHA256SUMS beside this row"},
+                "extended_depths_sha256": (sha256_file(d / "bitwidth-extended-depths.json")
+                                           if (d / "bitwidth-extended-depths.json").is_file() else None),
+                "retention": "keep result.json, CARD.md, SHA256SUMS and bitwidth-extended-depths.json beside this row"},
         "errors": clean(doc.get("errors") or {}),
     }
     row["row_id"] = row_id(row)
@@ -875,13 +982,26 @@ def validate_row(row: dict[str, Any]) -> list[str]:
             for side in ("cold", "warm_replay"):
                 if not _num((r.get(side) or {}).get("ttft_s")):
                     errs.append(f"measurements.prefill[{depth}].{side}.ttft_s is required for a measured depth")
-    for depth, r in ((meas.get("needles") or {}).get("depths") or {}).items():
+    nd = meas.get("needles") or {}
+    for depth, r in (nd.get("depths") or {}).items():
         if r.get("status") not in _DEPTH_STATUS:
             errs.append(f"measurements.needles.depths[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")
         if r.get("status") == "unsupported" and not r.get("reason"):
             errs.append(f"measurements.needles.depths[{depth}] is unsupported without a recorded reason")
         if r.get("status") == "measured" and not (_num(r.get("passed")) and _num(r.get("total"))):
             errs.append(f"measurements.needles.depths[{depth}] needs passed and total for a measured depth")
+    # N-B: the headline must equal the sum of the measured depths. A row that claims
+    # 12/12 pass_rate 1.0 while the depths sum to 12/24 is self-inconsistent.
+    _meas_nd = [r for r in (nd.get("depths") or {}).values()
+                if isinstance(r, dict) and r.get("status") == "measured"
+                and _num(r.get("passed")) and _num(r.get("total"))]
+    if _meas_nd:
+        _sp = sum(int(r["passed"]) for r in _meas_nd)
+        _st = sum(int(r["total"]) for r in _meas_nd)
+        if _num(nd.get("passed")) and int(nd["passed"]) != _sp:
+            errs.append(f"measurements.needles.passed {nd['passed']} does not equal the sum of measured depths ({_sp})")
+        if _num(nd.get("total")) and int(nd["total"]) != _st:
+            errs.append(f"measurements.needles.total {nd['total']} does not equal the sum of measured depths ({_st})")
     for depth, r in (meas.get("long_decode") or {}).items():
         if r.get("status") not in _DEPTH_STATUS:
             errs.append(f"measurements.long_decode[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")

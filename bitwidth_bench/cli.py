@@ -6,8 +6,8 @@
   bitwidth-bench submit result.json        (token from env BITWIDTH_BENCH_TOKEN)
 
   bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME --metadata appliance.json \
-      --served-context 262144 --out-dir runs/x --row row.json      (SparkModelBench, suite-v2)
-  bitwidth-bench spark-ingest runs/x --served-context 262144 --row row.json   (our run or an outside submission)
+      --served-context 264192 --out-dir runs/x --row row.json      (SparkModelBench, suite-v2)
+  bitwidth-bench spark-ingest runs/x --served-context 264192 --row row.json   (our run or an outside submission)
   bitwidth-bench lb-validate row.json      (check a leaderboard row against the schema rules)
 """
 from __future__ import annotations
@@ -400,7 +400,7 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
                                                         portable=a.portable, trial=a.trial, vendor=a.vendor)},
                          indent=2))
         print(f"\ndry run: nothing was sent and no directory was created. Served context {served}; "
-              f"minimum for a real run is {spark.MIN_SERVED_CONTEXT}.", file=sys.stderr)
+              f"minimum for a real run is {spark.recommended_context(prot)}.", file=sys.stderr)
         return 0
     spark.enforce_context_rule(served, dry_run=False, prot=prot)
     res = spark.run_spark(base_url=a.base_url, model=a.model, metadata=Path(a.metadata), out=Path(a.out_dir),
@@ -414,28 +414,29 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
         _log("bitwidth long_decode lane (ours, not SparkModelBench)...")
         long_decode = spark.run_long_decode(a.base_url, a.model, served, allow_remote=a.allow_remote,
                                             rounds=a.long_decode_rounds, log=_log)
+    extended = None
     if getattr(a, "extended_depths", False):
         _log("bitwidth extended depths (512K/1M prefill + needles, ours, not in their protocol)...")
         ext_pre = spark.measure_extended_prefill(a.base_url, a.model, served, log=_log)
         ext_nd = spark.measure_extended_needles(a.base_url, a.model, served, log=_log)
-        # Merge the measured extension depths into the result.json so ingest sees them.
-        rp = Path(a.out_dir) / "result.json"
-        doc = json.loads(rp.read_text())
-        lanes = doc.setdefault("lanes", {})
-        pre = lanes.setdefault("prefill", {})
-        for d, r in ext_pre.items():
-            pre[d] = r
-        nd = lanes.setdefault("needles", {})
-        if isinstance(nd, dict) and "depths" in nd:
-            for d, r in (ext_nd.get("depths") or {}).items():
-                nd["depths"][d] = r
-        else:
-            lanes["needles"] = ext_nd
-        rp.write_text(json.dumps(doc, indent=2) + "\n")
-        _log(f"extended depths merged into result.json: prefill {list(ext_pre)}, needles {list((ext_nd.get('depths') or {}))}")
+        # The measured extension depths go into a separate, clearly-labelled Bitwidth
+        # file. Their result.json is kept exactly as their run.py wrote it, so the
+        # bundle's SHA256SUMS still proves the raw files and the bundle stays
+        # re-ingestable. ingest() merges the extension data into the row in memory.
+        ext = {"prefill": ext_pre, "needles": ext_nd,
+               "note": "Bitwidth extension depths measured with the pinned harness's own "
+                       "bench functions; not part of the SparkModelBench protocol."}
+        (Path(a.out_dir) / "bitwidth-extended-depths.json").write_text(json.dumps(ext, indent=2) + "\n")
+        # Keep the bundle's SHA256SUMS proof complete: list the new Bitwidth file so
+        # the bundle still verifies and stays re-ingestable. result.json is untouched.
+        spark.append_to_sums(Path(a.out_dir), "bitwidth-extended-depths.json")
+        extended = ext
+        _log(f"extended depths written to bitwidth-extended-depths.json: "
+             f"prefill {list(ext_pre)}, needles {list((ext_nd.get('depths') or {}))}")
     row = spark.ingest(Path(a.out_dir), served_context=served, max_num_seqs=a.max_num_seqs,
                        long_decode=long_decode, plan=plan, notes=a.description,
-                       submitter={"name": "bitwidth-lab", "kind": "lab"}, channel="lab")
+                       submitter={"name": "bitwidth-lab", "kind": "lab"}, channel="lab",
+                       extended=extended)
     errs = spark.validate_row(row)
     text = json.dumps(row, indent=2)
     if a.row:
@@ -444,6 +445,12 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
         print(text)
     for e in errs:
         _err("row invalid: " + e)
+    # N-A: the flagship lab path must gate on the bundle's own SHA256SUMS proof, the
+    # same way cmd_spark_ingest does. A row whose raw-file proof says "tampered"
+    # must not publish with exit 0.
+    if not a.allow_unverified_sums and not (row["raw"]["sha256sums"] or {}).get("verified"):
+        _err("SHA256SUMS did not verify: " + str((row["raw"]["sha256sums"] or {}).get("reason")))
+        return 5
     _log(f"harness exit {res['exit']}; row {'valid' if not errs else f'has {len(errs)} problem(s)'}")
     return 0 if not errs else 5
 
@@ -669,7 +676,7 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--lanes", help="comma list from decode,prefill,c4,quality,needles,fidelity,concurrency "
                                   "(default: all but concurrency)")
     k.add_argument("--served-context", type=int, help="served context of the endpoint; required for a real run "
-                                                       f"and must be >= {spark.MIN_SERVED_CONTEXT}")
+                                                       f"and must be >= {spark.recommended_context()}")
     k.add_argument("--max-num-seqs", type=int, help="the server's max concurrent sequences, recorded in every row")
     k.add_argument("--comparison-id", default="bitwidth-lab")
     k.add_argument("--trial", help="shared text salt for a matched two-contender comparison")
@@ -678,6 +685,8 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--long-decode", action="store_true", help="also run the Bitwidth long-context decode lane")
     k.add_argument("--extended-depths", action="store_true",
                    help="also measure the Bitwidth 512K/1M prefill and needles extension depths (B2)")
+    k.add_argument("--allow-unverified-sums", action="store_true",
+                   help="publish the row even when the bundle's SHA256SUMS do not verify (the row records it)")
     k.add_argument("--long-decode-rounds", type=int, default=3)
     k.add_argument("--allow-remote", action="store_true", help="allow a non-loopback base URL for our own lanes")
     k.add_argument("--timeout", type=int, default=5400, help="seconds for the whole harness run")

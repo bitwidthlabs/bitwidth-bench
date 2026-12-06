@@ -97,14 +97,28 @@ def test_protocol_is_read_not_copied():
 
 
 def test_real_run_refuses_context_below_recommended():
-    # B2: the gate is recommended_context() = 262,152 (RigMark checks depth + 8),
-    # so a server at exactly 262,144 no longer silently drops the 256K depths.
-    for bad in (None, 0, 131_072, 262_143, 262_151):
+    # N-D: the gate is recommended_context() = 264,192 (RigMark checks depth + 8 for
+    # prefill and depth + max_tokens for needles, and the 256K extension needle depth
+    # needs depth + 2048), so a server at 262,152 no longer silently drops the 256K
+    # extension needle depth.
+    for bad in (None, 0, 131_072, 262_143, 262_151, 264_191):
         with pytest.raises(BenchFailure) as e:
             spark.enforce_context_rule(bad)
-        assert "262152" in str(e.value) or "262,152" in str(e.value)
-    # exactly 262,152 is allowed
-    spark.enforce_context_rule(262_152)
+        assert "264192" in str(e.value) or "264,192" in str(e.value)
+    # exactly 264,192 is allowed
+    spark.enforce_context_rule(264_192)
+
+
+def test_recommended_context_includes_the_extension_needle_depth():
+    # N-D: protocol.json stops at 131072 needles; the 256K extension needle depth is
+    # ours, so the gate must include it: 262144 + 2048 = 264192.
+    prot = spark.protocol()
+    assert spark.recommended_context(prot) == 264_192
+    # and at that context the plan marks every headline depth (their protocol + our
+    # 256K extension needle) as runnable, not unsupported
+    plan = spark.build_plan(264_192, lanes=("prefill", "needles"), prot=prot)
+    assert plan["lanes"]["prefill"]["depths"]["262144"]["status"] == "planned"
+    assert plan["lanes"]["needles"]["depths"]["262144"]["status"] == "planned"
 
 
 def test_dry_run_may_proceed_without_context():
@@ -191,7 +205,7 @@ def test_ingest_produces_a_valid_row(tmp_path):
 def test_ingest_maps_skips_to_unsupported_with_reason(tmp_path):
     doc = base_doc()
     doc["lanes"]["prefill"]["524288"] = {"skip": "context limit (262144) including output reserve"}
-    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=262_152)
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=264_192)
     assert row["measurements"]["prefill"]["524288"]["status"] == "unsupported"
     assert "context limit" in row["measurements"]["prefill"]["524288"]["reason"]
     assert row["measurements"]["needles"]["depths"]["1048576"]["status"] == "unsupported"
@@ -289,7 +303,7 @@ def test_validate_rejects_outside_row_without_submitter(tmp_path):
 def test_validate_rejects_below_minimum_context(tmp_path):
     d = make_run_dir(tmp_path)
     row = spark.ingest(d, served_context=131_072)
-    assert any("below the required minimum 262152" in e for e in spark.validate_row(row))
+    assert any("below the required minimum 264192" in e for e in spark.validate_row(row))
 
 
 def test_validate_rejects_unpinned_harness(tmp_path):
@@ -474,13 +488,13 @@ def test_validate_row_requires_served_context_for_sparkmodelbench(tmp_path):
 def test_validate_row_and_schema_agree_on_null_served_context(tmp_path):
     # B4: validate_row and the jsonschema contract must agree — null is not acceptable
     # for a sparkmodelbench row. The schema's allOf branch requires a non-null integer
-    # (minimum 262152); validate_row rejects null with a named error.
+    # (minimum 264192); validate_row rejects null with a named error.
     schema = json.loads((Path(__file__).resolve().parent.parent / "schema" /
                          "leaderboard.v1.schema.json").read_text())
     allOf = schema["allOf"][0]["then"]["properties"]["metadata"]["properties"]["serving"]
     assert allOf["required"] == ["served_context"]
     assert allOf["properties"]["served_context"]["type"] == "integer"
-    assert allOf["properties"]["served_context"]["minimum"] == 262152
+    assert allOf["properties"]["served_context"]["minimum"] == 264192
     row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
     row["metadata"]["serving"]["served_context"] = None
     assert any("served_context is required" in e for e in spark.validate_row(row))
@@ -584,3 +598,140 @@ def test_cli_lb_validate_reports_bad_rows(tmp_path, capsys):
     assert cli.main(["lb-validate", str(p2)]) == 1
     err = capsys.readouterr()
     assert "INVALID" in err.out and "submitter" in err.out
+
+
+# ---------------------------------------------------------------- round-3 fixes (N-A..N-E)
+
+
+def _fake_ext_pre() -> dict:
+    return {"524288": {"cold": {"ttft_s": 0.5, "tokens_s": 100.0, "cached_tokens": [0]},
+                       "warm_replay": {"ttft_s": 0.4, "tokens_s": 120.0, "cached_tokens": [0]}}}
+
+
+def _fake_ext_nd() -> dict:
+    return {"passed": 4, "total": 12, "pass_rate": 0.333333, "wall_s": 30.0,
+            "depths": {"262144": {"passed": 4, "total": 12, "wall_s": 30.0},
+                       "524288": {"skip": "context limit (1048576) including output reserve"}}}
+
+
+def test_cli_extended_depths_keeps_result_json_and_verifies(tmp_path, capsys, monkeypatch):
+    """N-A: --extended-depths must not destroy the bundle's SHA256SUMS proof.
+
+    The measured extension rows go to a separate labelled Bitwidth file, their
+    result.json is untouched, the row verifies, and the bundle stays re-ingestable.
+    """
+    from bitwidth_bench import cli
+
+    with MockEndpoint() as srv:
+        monkeypatch.setattr(spark, "run_spark", lambda **kw: _fake_run_spark(kw, tmp_path))
+        monkeypatch.setattr(spark, "measure_extended_prefill",
+                            lambda *a, **kw: _fake_ext_pre())
+        monkeypatch.setattr(spark, "measure_extended_needles",
+                            lambda *a, **kw: _fake_ext_nd())
+        ap = tmp_path / "appliance.json"
+        ap.write_text(json.dumps(MOCK_APPLIANCE))
+        out_dir = tmp_path / "run"
+        row_path = tmp_path / "row.json"
+        code = cli.main(["spark-run", "--base-url", srv.url, "--model", "mock-model",
+                         "--metadata", str(ap), "--out-dir", str(out_dir),
+                         "--served-context", "1048576", "--max-num-seqs", "4",
+                         "--extended-depths", "--row", str(row_path)])
+        assert code == 0, capsys.readouterr().err
+        row = json.loads(row_path.read_text())
+        # the bundle's own raw-file proof verifies (their result.json was not rewritten)
+        assert row["raw"]["sha256sums"]["verified"] is True
+        # the extension data lives in a separate labelled file, fingerprinted in the row
+        ext_file = out_dir / "bitwidth-extended-depths.json"
+        assert ext_file.is_file()
+        assert row["raw"]["extended_depths_sha256"] == hashlib.sha256(ext_file.read_bytes()).hexdigest()
+        # their result.json is byte-identical to what their run.py wrote (untouched)
+        assert (out_dir / "result.json").read_text() == json.dumps(
+            json.loads(FIXTURE.read_text()), indent=2) + "\n"
+        # the row carries the merged extension depths and a consistent headline
+        assert "524288" in row["measurements"]["prefill"]
+        nd = row["measurements"]["needles"]
+        assert "262144" in nd["depths"] and nd["depths"]["262144"]["extension"] is True
+        assert spark.validate_row(row) == []
+        assert "bitwidth_extended_depths" in row["comparability"]["flags"]
+        # and the bundle stays re-ingestable: spark-ingest on the same dir exits 0
+        code = cli.main(["spark-ingest", str(out_dir), "--served-context", "1048576",
+                         "--max-num-seqs", "4", "--channel", "community",
+                         "--submitter", "someone", "--row", str(tmp_path / "row2.json")])
+        assert code == 0, capsys.readouterr().err
+
+
+def _fake_run_spark(kw: dict, tmp_path: Path) -> dict:
+    """Create the run directory the way their run.py would, from the fixture."""
+    out = Path(kw["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    doc = json.loads(FIXTURE.read_text())
+    (out / "result.json").write_text(json.dumps(doc, indent=2) + "\n")
+    (out / "CARD.md").write_text("# mock · SparkModelBench\n\nsynthetic fixture, not a measurement\n")
+    files = sorted(f for f in out.rglob("*") if f.is_file())
+    (out / "SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(out)}\n" for f in files))
+    return {"result": out / "result.json", "exit": 0}
+
+
+def test_recompute_needles_headline_matches_measured_depths():
+    """N-B: the headline must equal the sum of the measured depths."""
+    nd = {"passed": 12, "total": 12, "pass_rate": 1.0, "wall_s": 10.0,
+          "depths": {"16384": {"passed": 6, "total": 6, "wall_s": 5.0},
+                     "262144": {"passed": 0, "total": 6, "wall_s": 5.0},
+                     "1048576": {"skip": "context limit"}}}
+    out = spark.recompute_needles_headline(nd)
+    assert out["passed"] == 6 and out["total"] == 12
+    assert out["pass_rate"] == 0.5
+    assert out["wall_s"] == 10.0
+
+
+def test_validate_row_rejects_needles_headline_inconsistent_with_depths(tmp_path):
+    """N-B: a row claiming 12/12 while the depths sum to 12/24 must be rejected."""
+    d = make_run_dir(tmp_path)
+    row = spark.ingest(d, served_context=1_048_576)
+    nd = row["measurements"]["needles"]
+    # break the headline so it no longer equals the sum of the measured depths
+    nd["passed"] = 12
+    nd["total"] = 12
+    nd["pass_rate"] = 1.0
+    errs = spark.validate_row(row)
+    assert any("does not equal the sum of measured depths" in e for e in errs)
+    # the schema documents the contract (headline must equal the sum of the measured
+    # depths) so the two validators agree on what a valid row is
+    schema = json.loads((Path(__file__).resolve().parent.parent / "schema" /
+                         "leaderboard.v1.schema.json").read_text())
+    nd_schema = schema["properties"]["measurements"]["properties"]["needles"]["properties"]
+    assert "sum of passed over the measured depths" in nd_schema["passed"]["description"]
+    assert "sum of total over the measured depths" in nd_schema["total"]["description"]
+
+
+def test_verify_sums_rejects_outside_symlink_without_raising(tmp_path):
+    """N-C: a symlink whose target escapes the run dir is rejected, never a traceback."""
+    d = make_run_dir(tmp_path)
+    outside = tmp_path / "secret_outside.txt"
+    outside.write_text("top secret\n")
+    (d / "link.txt").symlink_to(outside)
+    res = spark.verify_sums(d)
+    assert res["verified"] is False
+    assert any("symlink or path escapes" in b for b in res["bad"])
+    # and through the real command: spark-ingest exits 5 with a clean message,
+    # no ValueError traceback escaping main()
+    from bitwidth_bench import cli
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576",
+                     "--submitter", "someone", "--row", str(tmp_path / "r.json")])
+    assert code == 5
+
+
+def test_cli_dry_run_prints_the_real_gate(tmp_path, capsys):
+    """N-E: --dry-run must print recommended_context(), not the stale 262,144 floor."""
+    from bitwidth_bench import cli
+
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps(MOCK_APPLIANCE))
+    code = cli.main(["spark-run", "--base-url", "http://127.0.0.1:9", "--model", "mock-model",
+                     "--metadata", str(ap), "--out-dir", str(tmp_path / "never"),
+                     "--served-context", "262144", "--dry-run"])
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "264192" in err
+    assert "262144" not in err.split("minimum for a real run is ")[1].split(".")[0]
