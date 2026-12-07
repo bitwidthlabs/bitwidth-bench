@@ -192,7 +192,11 @@ def test_ingest_produces_a_valid_row(tmp_path):
     d = make_run_dir(tmp_path)
     row = spark.ingest(d, served_context=1_048_576, max_num_seqs=4)
     assert spark.validate_row(row) == []
-    assert row["schema"] == "bitwidth-lb.v1" and row["kind"] == "sparkmodelbench"
+    assert row["schema"] == "bitwidth-lb.v1.1" and row["kind"] == "sparkmodelbench"
+    assert row["headline_context"] == 524288
+    assert row["ttft_s_at_headline"] == 0.017
+    assert row["needle_pass_at_headline"] == 0.0
+    assert row["decode_tok_s_at_headline"] is None  # long_decode not merged on this ingest
     assert row["suite_version"] == "bitwidth-suite-v2"
     assert row["metadata"]["harness"]["upstream_sha"] == spark.PINNED_SHA
     assert row["metadata"]["serving"]["max_num_seqs"] == 4
@@ -347,7 +351,7 @@ def test_validate_rejects_bad_schema_and_flags(tmp_path):
     row["comparability"]["flags"] = "chat_only_portable"
     row["comparability"]["suite_version"] = "bitwidth-suite-v0"
     errs = spark.validate_row(row)
-    assert any("schema must be bitwidth-lb.v1" in e for e in errs)
+    assert any("schema must be one of" in e for e in errs)
     assert any("flags must be a list" in e for e in errs)
     assert any("comparability.suite_version" in e for e in errs)
 
@@ -603,6 +607,15 @@ def test_cli_lb_validate_reports_bad_rows(tmp_path, capsys):
 # ---------------------------------------------------------------- round-3 fixes (N-A..N-E)
 
 
+def _fake_long_decode() -> dict:
+    return {"262144": {"status": "measured", "extension": True, "tokens_s": 40.0, "ttft_s": 1.2,
+                       "gen_tokens": 128, "rounds": 1},
+            "524288": {"status": "measured", "extension": True, "tokens_s": 22.0, "ttft_s": 2.4,
+                       "gen_tokens": 128, "rounds": 1},
+            "1048576": {"status": "unsupported", "reason": "depth exceeds served context",
+                        "extension": True}}
+
+
 def _fake_ext_pre() -> dict:
     return {"524288": {"cold": {"ttft_s": 0.5, "tokens_s": 100.0, "cached_tokens": [0]},
                        "warm_replay": {"ttft_s": 0.4, "tokens_s": 120.0, "cached_tokens": [0]}}}
@@ -624,6 +637,8 @@ def test_cli_extended_depths_keeps_result_json_and_verifies(tmp_path, capsys, mo
 
     with MockEndpoint() as srv:
         monkeypatch.setattr(spark, "run_spark", lambda **kw: _fake_run_spark(kw, tmp_path))
+        monkeypatch.setattr(spark, "run_long_decode",
+                            lambda *a, **kw: _fake_long_decode())
         monkeypatch.setattr(spark, "measure_extended_prefill",
                             lambda *a, **kw: _fake_ext_pre())
         monkeypatch.setattr(spark, "measure_extended_needles",
@@ -635,7 +650,8 @@ def test_cli_extended_depths_keeps_result_json_and_verifies(tmp_path, capsys, mo
         code = cli.main(["spark-run", "--base-url", srv.url, "--model", "mock-model",
                          "--metadata", str(ap), "--out-dir", str(out_dir),
                          "--served-context", "1048576", "--max-num-seqs", "4",
-                         "--extended-depths", "--row", str(row_path)])
+                         "--extended-depths", "--no-long-decode",
+                         "--row", str(row_path)])
         assert code == 0, capsys.readouterr().err
         row = json.loads(row_path.read_text())
         # the bundle's own raw-file proof verifies (their result.json was not rewritten)
@@ -818,3 +834,175 @@ def test_cli_dry_run_prints_the_real_gate(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "264192" in err
     assert "262144" not in err.split("minimum for a real run is ")[1].split(".")[0]
+
+
+# ---------------------------------------------------------------- LC-4: long-context headline (v1.1)
+
+
+def test_default_lanes_include_long_decode_and_filter_for_their_runpy():
+    assert "long_decode" in spark.DEFAULT_LANES
+    assert "long_decode" not in spark.spark_lanes_only(spark.DEFAULT_LANES)
+    assert spark.spark_lanes_only(spark.DEFAULT_LANES) == spark.SPARK_DEFAULT_LANES
+
+
+def test_headline_block_picks_largest_measured_depth_at_or_above_262k(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576,
+                       long_decode=_fake_long_decode())
+    assert spark.validate_row(row) == []
+    # fixture measures prefill+needles at 524288; long_decode also measured there
+    assert row["headline_context"] == 524288
+    assert row["decode_tok_s_at_headline"] == 22.0
+    assert row["ttft_s_at_headline"] == 0.017  # cold prefill, not long_decode TTFT
+    assert row["needle_pass_at_headline"] == 0.0
+    assert "bitwidth_long_decode_lane" in row["comparability"]["flags"]
+
+
+def test_headline_absent_when_nothing_measured_at_262k(tmp_path):
+    doc = base_doc()
+    doc["lanes"]["prefill"] = {d: r for d, r in doc["lanes"]["prefill"].items()
+                               if int(d) < 262_144}
+    nd = doc["lanes"]["needles"]
+    nd["depths"] = {d: r for d, r in nd["depths"].items() if int(d) < 262_144}
+    row = spark.ingest(make_run_dir(tmp_path, doc), served_context=1_048_576)
+    assert row["headline_context"] is None
+    errs = spark.validate_row(row)
+    assert any("no headline" in e for e in errs)
+
+
+def test_legacy_v1_row_validates_without_headline(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576)
+    row["schema"] = "bitwidth-lb.v1"
+    for k in spark.HEADLINE_FIELDS:
+        row.pop(k, None)
+    assert spark.validate_row(row) == []
+
+
+def test_sort_by_headline_is_decode_tok_s_descending():
+    rows = [
+        {"decode_tok_s_at_headline": 10.0, "headline_context": 262144},
+        {"decode_tok_s_at_headline": None, "headline_context": 262144},
+        {"decode_tok_s_at_headline": 40.0, "headline_context": 524288},
+    ]
+    ordered = spark.sort_by_headline(rows)
+    assert [r["decode_tok_s_at_headline"] for r in ordered] == [40.0, 10.0, None]
+
+
+def test_schema_v1_1_requires_headline_fields():
+    schema = json.loads((Path(__file__).resolve().parent.parent / "schema" /
+                         "leaderboard.v1.schema.json").read_text())
+    assert "bitwidth-lb.v1.1" in schema["properties"]["schema"]["enum"]
+    for k in spark.HEADLINE_FIELDS:
+        assert k in schema["properties"]
+    then = schema["allOf"][1]["then"]
+    assert then["required"] == list(spark.HEADLINE_FIELDS)
+    assert then["properties"]["headline_context"]["minimum"] == 262144
+    desc = schema["properties"]["decode_tok_s_at_headline"]["description"]
+    assert "SORT" in desc and "headline" in desc.lower()
+
+
+def test_render_report_leads_with_long_context_table(tmp_path):
+    row = spark.ingest(make_run_dir(tmp_path), served_context=1_048_576,
+                       long_decode=_fake_long_decode())
+    text = spark.render_report(row)
+    assert text.startswith("# Long-context headline")
+    assert "## Long context" in text
+    assert "| depth | TTFT (s) | prefill tok/s | decode tok/s | needle pass |" in text
+    long_at = text.index("## Long context")
+    short_at = text.index("## Secondary: short context")
+    assert long_at < short_at
+    assert "← headline" in text
+    assert "524288" in text or "512K" in text
+    # short-prompt decode must not appear before the long-context table
+    assert text.index("### Decode (short prompts)") > short_at
+    assert "must not lead" in text.lower() or "secondary" in text[short_at:short_at + 400].lower()
+
+
+def test_cli_spark_run_defaults_long_decode_and_extended(tmp_path, capsys, monkeypatch):
+    from bitwidth_bench import cli
+
+    called = {"lanes": None, "ld": False, "ext": False}
+
+    def fake_run(**kw):
+        called["lanes"] = kw["lanes"]
+        return _fake_run_spark(kw, tmp_path)
+
+    monkeypatch.setattr(spark, "run_spark", fake_run)
+    monkeypatch.setattr(spark, "run_long_decode",
+                        lambda *a, **kw: called.__setitem__("ld", True) or _fake_long_decode())
+    monkeypatch.setattr(spark, "measure_extended_prefill",
+                        lambda *a, **kw: called.__setitem__("ext", True) or _fake_ext_pre())
+    monkeypatch.setattr(spark, "measure_extended_needles",
+                        lambda *a, **kw: _fake_ext_nd())
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps(MOCK_APPLIANCE))
+    row_path = tmp_path / "row.json"
+    with MockEndpoint() as srv:
+        code = cli.main(["spark-run", "--base-url", srv.url, "--model", "mock-model",
+                         "--metadata", str(ap), "--out-dir", str(tmp_path / "run"),
+                         "--served-context", "1048576", "--max-num-seqs", "4",
+                         "--row", str(row_path)])
+    assert code == 0, capsys.readouterr().err
+    assert "long_decode" not in called["lanes"]
+    assert called["ld"] is True and called["ext"] is True
+    row = json.loads(row_path.read_text())
+    assert row["schema"] == "bitwidth-lb.v1.1"
+    assert row["headline_context"] == 524288
+    assert row["decode_tok_s_at_headline"] == 22.0
+    report = (tmp_path / "REPORT.md").read_text()
+    assert report.startswith("# Long-context headline")
+    assert "## Long context" in report
+    assert "## Secondary: short context" in report
+    assert spark.validate_row(row) == []
+
+
+def test_cli_spark_run_opt_out_flags(tmp_path, capsys, monkeypatch):
+    from bitwidth_bench import cli
+
+    called = {"ld": False, "ext": False}
+    monkeypatch.setattr(spark, "run_spark", lambda **kw: _fake_run_spark(kw, tmp_path))
+    monkeypatch.setattr(spark, "run_long_decode",
+                        lambda *a, **kw: called.__setitem__("ld", True) or _fake_long_decode())
+    monkeypatch.setattr(spark, "measure_extended_prefill",
+                        lambda *a, **kw: called.__setitem__("ext", True) or _fake_ext_pre())
+    monkeypatch.setattr(spark, "measure_extended_needles",
+                        lambda *a, **kw: _fake_ext_nd())
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps(MOCK_APPLIANCE))
+    with MockEndpoint() as srv:
+        code = cli.main(["spark-run", "--base-url", srv.url, "--model", "mock-model",
+                         "--metadata", str(ap), "--out-dir", str(tmp_path / "run"),
+                         "--served-context", "1048576", "--no-long-decode",
+                         "--no-extended-depths", "--row", str(tmp_path / "row.json")])
+    assert code == 0, capsys.readouterr().err
+    assert called["ld"] is False and called["ext"] is False
+
+
+def test_cli_dry_run_plan_includes_long_decode_not_forwarded(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    ap = tmp_path / "appliance.json"
+    ap.write_text(json.dumps(MOCK_APPLIANCE))
+    code = cli.main(["spark-run", "--base-url", "http://127.0.0.1:9", "--model", "mock-model",
+                     "--metadata", str(ap), "--out-dir", str(tmp_path / "never"), "--dry-run"])
+    assert code == 0
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)
+    assert "long_decode" in doc["plan"]["lanes"]
+    assert doc["long_decode"] is True and doc["extended_depths"] is True
+    assert "long_decode" not in doc["would_run"]
+    assert "long_decode=on" in captured.err
+
+
+def test_cli_ingest_writes_report_md(tmp_path, capsys):
+    from bitwidth_bench import cli
+
+    d = make_run_dir(tmp_path)
+    row_path = tmp_path / "out" / "row.json"
+    row_path.parent.mkdir()
+    code = cli.main(["spark-ingest", str(d), "--served-context", "1048576",
+                     "--channel", "community", "--submitter", "someone",
+                     "--row", str(row_path)])
+    assert code == 0, capsys.readouterr().err
+    report = (row_path.parent / "REPORT.md").read_text()
+    assert "## Long context" in report
+    assert "← headline" in report

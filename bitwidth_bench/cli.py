@@ -6,7 +6,8 @@
   bitwidth-bench submit result.json        (token from env BITWIDTH_BENCH_TOKEN)
 
   bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME --metadata appliance.json \
-      --served-context 264192 --out-dir runs/x --row row.json      (SparkModelBench, suite-v2)
+      --served-context 264192 --out-dir runs/x --row row.json      (SparkModelBench, suite-v2;
+                                                                   long_decode + 512K/1M depths on by default)
   bitwidth-bench spark-ingest runs/x --served-context 264192 --row row.json   (our run or an outside submission)
   bitwidth-bench lb-validate row.json      (check a leaderboard row against the schema rules)
 """
@@ -377,18 +378,39 @@ def _read_served_context(a: argparse.Namespace) -> int | None:
     return None
 
 
+def _emit_row(row: dict[str, Any], a: argparse.Namespace) -> None:
+    """Write the leaderboard row and the Bitwidth REPORT.md (long-context first)."""
+    from . import spark
+    text = json.dumps(row, indent=2)
+    report = spark.render_report(row)
+    report_path = getattr(a, "report", None)
+    if a.row:
+        Path(a.row).write_text(text + "\n")
+        Path(report_path or Path(a.row).with_name("REPORT.md")).write_text(report)
+    else:
+        print(text)
+        if report_path:
+            Path(report_path).write_text(report)
+
+
 def cmd_spark_run(a: argparse.Namespace) -> int:
     """Run the pinned SparkModelBench harness against an endpoint, then ingest to a row."""
     from . import spark
 
     pin = spark.check_pin(a.vendor, require_clean=not a.dry_run)
     prot = spark.protocol(a.vendor)
-    lanes = tuple(a.lanes.split(",")) if a.lanes else spark.DEFAULT_LANES
+    # Their run.py never sees long_decode. DEFAULT_LANES includes it for the *plan*,
+    # but the subprocess only gets SparkModelBench lanes.
+    lanes = spark.spark_lanes_only(
+        tuple(a.lanes.split(",")) if a.lanes else spark.DEFAULT_LANES)
     for lane in lanes:
         if lane not in spark.LANES:
             raise BenchFailure(f"unknown lane {lane!r}; choose from {', '.join(spark.LANES)}", 2)
+    want_ld = bool(a.long_decode)
+    want_ext = bool(getattr(a, "extended_depths", True))
     served = _read_served_context(a)
-    plan = spark.build_plan(served, lanes=lanes + (("long_decode",) if a.long_decode else ()), prot=prot)
+    plan_lanes = lanes + (("long_decode",) if want_ld else ())
+    plan = spark.build_plan(served, lanes=plan_lanes, prot=prot)
     if not a.metadata or not Path(a.metadata).is_file():
         raise BenchFailure("--metadata is required: it is the appliance.json SparkModelBench records "
                            "(hardware, engine, image digest, context limit, scheduler)", 2)
@@ -397,10 +419,13 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
                           "would_run": spark.spark_argv(a.base_url, a.model, Path(a.metadata),
                                                         Path(a.out_dir), lanes=lanes,
                                                         comparison_id=a.comparison_id, effort=a.effort,
-                                                        portable=a.portable, trial=a.trial, vendor=a.vendor)},
+                                                        portable=a.portable, trial=a.trial, vendor=a.vendor),
+                          "long_decode": want_ld, "extended_depths": want_ext},
                          indent=2))
         print(f"\ndry run: nothing was sent and no directory was created. Served context {served}; "
-              f"minimum for a real run is {spark.recommended_context(prot)}.", file=sys.stderr)
+              f"minimum for a real run is {spark.recommended_context(prot)}. "
+              f"long_decode={'on' if want_ld else 'off'}; extended_depths={'on' if want_ext else 'off'}.",
+              file=sys.stderr)
         return 0
     spark.enforce_context_rule(served, dry_run=False, prot=prot)
     res = spark.run_spark(base_url=a.base_url, model=a.model, metadata=Path(a.metadata), out=Path(a.out_dir),
@@ -410,12 +435,12 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
         _err(f"the harness produced no result.json (exit {res['exit']}); see {a.out_dir}")
         return res["exit"] or 5
     long_decode = None
-    if a.long_decode:
+    if want_ld:
         _log("bitwidth long_decode lane (ours, not SparkModelBench)...")
         long_decode = spark.run_long_decode(a.base_url, a.model, served, allow_remote=a.allow_remote,
                                             rounds=a.long_decode_rounds, log=_log)
     extended = None
-    if getattr(a, "extended_depths", False):
+    if want_ext:
         _log("bitwidth extended depths (512K/1M prefill + needles, ours, not in their protocol)...")
         ext_pre = spark.measure_extended_prefill(a.base_url, a.model, served, log=_log)
         ext_nd = spark.measure_extended_needles(a.base_url, a.model, served, log=_log)
@@ -438,11 +463,7 @@ def cmd_spark_run(a: argparse.Namespace) -> int:
                        submitter={"name": "bitwidth-lab", "kind": "lab"}, channel="lab",
                        extended=extended)
     errs = spark.validate_row(row)
-    text = json.dumps(row, indent=2)
-    if a.row:
-        Path(a.row).write_text(text + "\n")
-    else:
-        print(text)
+    _emit_row(row, a)
     for e in errs:
         _err("row invalid: " + e)
     # N-A: the flagship lab path must gate on the bundle's own SHA256SUMS proof, the
@@ -484,11 +505,7 @@ def cmd_spark_ingest(a: argparse.Namespace) -> int:
                        submitter=submitter, channel=a.channel, long_decode=long_decode, plan=plan,
                        notes=a.description, extended_json=extended_json)
     errs = spark.validate_row(row)
-    text = json.dumps(row, indent=2)
-    if a.row:
-        Path(a.row).write_text(text + "\n")
-    else:
-        print(text)
+    _emit_row(row, a)
     for e in errs:
         _err("row invalid: " + e)
     if not a.allow_unverified_sums and not (row["raw"]["sha256sums"] or {}).get("verified"):
@@ -590,8 +607,8 @@ def cmd_submit(a: argparse.Namespace) -> int:
     for rec in results:
         # A bitwidth-lb.v1 row is not a llama.cpp suite record: the leaderboard API has no
         # v2 endpoint yet, so refuse rather than post a row the site would reject or mislabel.
-        if rec.get("schema") == spark.ROW_SCHEMA:
-            raise BenchFailure("this is a bitwidth-lb.v1 leaderboard row (spark-run / spark-ingest). It is not "
+        if rec.get("schema") in spark.ROW_SCHEMAS:
+            raise BenchFailure("this is a bitwidth-lb.v1 / v1.1 leaderboard row (spark-run / spark-ingest). It is not "
                                "submitted by this runner: hand it to the leaderboard import, see "
                                "docs/LEADERBOARD-IMPORT.md", 2)
         kind = (rec.get("community") or {}).get("kind")
@@ -682,7 +699,7 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--metadata", required=True, help="appliance.json (hardware, engine, context_limit, scheduler)")
     k.add_argument("--out-dir", required=True, help="new directory for their raw result.json/CARD.md/SHA256SUMS")
     k.add_argument("--lanes", help="comma list from decode,prefill,c4,quality,needles,fidelity,concurrency "
-                                  "(default: all but concurrency)")
+                                  "(default: all but concurrency; long_decode is ours and is on by default)")
     k.add_argument("--served-context", type=int, help="served context of the endpoint; required for a real run "
                                                        f"and must be >= {spark.recommended_context()}")
     k.add_argument("--max-num-seqs", type=int, help="the server's max concurrent sequences, recorded in every row")
@@ -690,16 +707,19 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--trial", help="shared text salt for a matched two-contender comparison")
     k.add_argument("--effort", choices=["low", "medium", "xhigh", "default"], default="low")
     k.add_argument("--portable", action="store_true", help="chat-only endpoint: skip exact prefill, standard C4 fields")
-    k.add_argument("--long-decode", action="store_true", help="also run the Bitwidth long-context decode lane")
-    k.add_argument("--extended-depths", action="store_true",
-                   help="also measure the Bitwidth 512K/1M prefill and needles extension depths (B2)")
+    k.add_argument("--long-decode", action=argparse.BooleanOptionalAction, default=True,
+                   help="Bitwidth long-context decode lane (default: on). --no-long-decode opts out.")
+    k.add_argument("--extended-depths", action=argparse.BooleanOptionalAction, default=True,
+                   help="Bitwidth 512K/1M prefill and needles extension depths (default: on). "
+                        "--no-extended-depths opts out.")
     k.add_argument("--allow-unverified-sums", action="store_true",
                    help="publish the row even when the bundle's SHA256SUMS do not verify (the row records it)")
     k.add_argument("--long-decode-rounds", type=int, default=3)
     k.add_argument("--allow-remote", action="store_true", help="allow a non-loopback base URL for our own lanes")
     k.add_argument("--timeout", type=int, default=5400, help="seconds for the whole harness run")
     k.add_argument("--description", help="notes for the row (paths, hosts and emails are stripped)")
-    k.add_argument("--row", help="write the leaderboard row here")
+    k.add_argument("--row", help="write the leaderboard row here (also writes sibling REPORT.md)")
+    k.add_argument("--report", help="write the Bitwidth REPORT.md here (default: REPORT.md beside --row)")
     k.add_argument("--dry-run", action="store_true", help="print the pin, the plan and the command; send nothing")
     _common_spark(k)
     k.set_defaults(fn=cmd_spark_run)
@@ -718,7 +738,8 @@ def parser() -> argparse.ArgumentParser:
                    help="Bitwidth extension-depths block to merge (default: "
                         "bitwidth-extended-depths.json beside result.json, when present)")
     g.add_argument("--description", help="notes for the row")
-    g.add_argument("--row", help="write the row here (default: print)")
+    g.add_argument("--row", help="write the row here (default: print; also writes sibling REPORT.md)")
+    g.add_argument("--report", help="write the Bitwidth REPORT.md here (default: REPORT.md beside --row)")
     g.add_argument("--allow-unverified-sums", action="store_true",
                    help="import even when their SHA256SUMS do not verify (the row records it)")
     _common_spark(g)

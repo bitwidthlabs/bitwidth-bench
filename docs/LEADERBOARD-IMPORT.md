@@ -1,7 +1,9 @@
-# Leaderboard import: `bitwidth-lb.v1`
+# Leaderboard import: `bitwidth-lb.v1` / `bitwidth-lb.v1.1`
 
 The row contract for the Bitwidth.AI model benchmark leaderboard. One schema accepts **both**
-our own runs and outside submissions in SparkModelBench `result.json` format.
+our own runs and outside submissions in SparkModelBench `result.json` format. Producers emit
+`bitwidth-lb.v1.1` (headline block required). `bitwidth-lb.v1` rows already recorded remain
+importable without those fields. Reporting rule: [`REPORTING.md`](REPORTING.md).
 
 - Schema: [`schema/leaderboard.v1.schema.json`](../schema/leaderboard.v1.schema.json)
   (`$id: https://bitwidth.ai/schema/leaderboard.v1.json`, draft 2020-12)
@@ -13,8 +15,24 @@ our own runs and outside submissions in SparkModelBench `result.json` format.
 - Why this suite: [`../REPLACE-VS-IMPROVE.md`](../REPLACE-VS-IMPROVE.md)
 
 A row is **not** a `submit` payload. `bitwidth-bench submit` refuses any file whose `schema` is
-`bitwidth-lb.v1`, because the site has no v2 endpoint yet; rows go to the leaderboard import,
-not to `/bench/submit`.
+`bitwidth-lb.v1` or `bitwidth-lb.v1.1`, because the site has no v2 endpoint yet; rows go to the
+leaderboard import, not to `/bench/submit`.
+
+## Headline block (`bitwidth-lb.v1.1`)
+
+Long context is the headline (Wes, 7 Dec 2026). Every v1.1 row carries four fields taken from
+the **largest measured depth ≥ 262,144**:
+
+| Field | Source |
+|---|---|
+| `headline_context` | that depth |
+| `decode_tok_s_at_headline` | `long_decode` tok/s at that depth (null if the lane did not measure it) |
+| `ttft_s_at_headline` | cold prefill TTFT at that depth, else long_decode TTFT |
+| `needle_pass_at_headline` | needles passed/total at that depth (0–1) |
+
+Default **sort key** is `decode_tok_s_at_headline` descending (`spark.sort_by_headline()`). A
+row with nothing measured at ≥ 262,144 has `headline_context: null` and `validate_row()`
+refuses it as a v1.1 publish. Short-context decode is not a sort key.
 
 ## Two kinds of row, one table
 

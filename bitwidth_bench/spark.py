@@ -40,12 +40,23 @@ NESTED_PINS = {
 # Their result.json reports the same commits keyed by directory basename.
 NESTED_PINS_BASE = {k.split("/")[-1]: v for k, v in NESTED_PINS.items()}
 HARNESS_NAME = "sparkmodelbench"
-ROW_SCHEMA = "bitwidth-lb.v1"           # the leaderboard row contract (schema/leaderboard.v1.schema.json)
+# LC-4 (Wes, Dec 7 11:52 ET): long context is the headline. Rows are emitted as
+# bitwidth-lb.v1.1, which adds the four headline fields; the API still accepts the v1
+# rows already recorded, so both are listed and validate_row branches on the value.
+ROW_SCHEMA = "bitwidth-lb.v1.1"          # the leaderboard row contract (schema/leaderboard.v1.schema.json)
+ROW_SCHEMAS = ("bitwidth-lb.v1", "bitwidth-lb.v1.1")
+HEADLINE_SCHEMA_MIN = "bitwidth-lb.v1.1"  # rows at or above this must carry the headline block
 SUITE_ID = "bitwidth-suite-v2"          # SparkModelBench protocol v2 is the core suite
 PREV_SUITE_IDS = ("bitwidth-suite-v0", "bitwidth-suite-v1")
 
 # Wes's rule (Dec 5 2026): a real run must be served at at least this context.
 MIN_SERVED_CONTEXT = 262_144
+# LC-4: the headline is taken from the largest measured depth at or above this. A row
+# with nothing measured here has no headline and must not be published as one.
+HEADLINE_MIN_DEPTH = 262_144
+# Anything at or above this depth belongs in the report's long-context table; below it
+# the numbers are secondary context only (docs/REPORTING.md).
+LONG_DEPTH_MIN = 131_072
 # Their protocol.json prefill depths; anything above these is a Bitwidth extension.
 BASE_PREFILL_DEPTHS = (8192, 32768, 65536, 131072, 262144)
 EXT_PREFILL_DEPTHS = (524288, 1048576)
@@ -58,8 +69,22 @@ LONG_DECODE_TOKENS = 128
 # Output reserve RigMark uses when checking a depth against the context limit.
 PREFILL_RESERVE = 8
 LANES = ("decode", "prefill", "c4", "quality", "needles", "fidelity", "concurrency")
-DEFAULT_LANES = ("decode", "prefill", "c4", "quality", "needles", "fidelity")
+# Their protocol lanes. long_decode is ours (run by us, not by their run.py).
+SPARK_DEFAULT_LANES = ("decode", "prefill", "c4", "quality", "needles", "fidelity")
 OUR_LANES = ("long_decode",)
+# LC-4: the default for `run`/`spark-run` is the whole long-context set — their protocol
+# lanes plus our long_decode lane plus the 512K/1M extension depths. Long context is the
+# headline, so it is no longer opt-in: --no-long-decode / --no-extended-depths opt OUT.
+DEFAULT_LANES = SPARK_DEFAULT_LANES + OUR_LANES
+HEADLINE_FIELDS = ("headline_context", "decode_tok_s_at_headline",
+                   "ttft_s_at_headline", "needle_pass_at_headline")
+# Leaderboard default sort: decode tok/s at the headline depth, descending.
+HEADLINE_SORT_KEY = "decode_tok_s_at_headline"
+
+
+def spark_lanes_only(lanes: tuple[str, ...]) -> tuple[str, ...]:
+    """Lanes their run.py understands. ``long_decode`` is ours and is never forwarded."""
+    return tuple(l for l in lanes if l not in OUR_LANES)
 
 # ---------------------------------------------------------------- pin check
 
@@ -301,6 +326,7 @@ def run_spark(*, base_url: str, model: str, metadata: Path, out: Path, lanes: tu
               runner: Callable[..., Any] = subprocess.run, log: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Launch the pinned SparkModelBench run.py. Returns {exit, result, out}."""
     check_pin(vendor, require_clean=True)
+    lanes = spark_lanes_only(lanes)
     for lane in lanes:
         if lane not in LANES:
             raise BenchFailure(f"unknown SparkModelBench lane {lane!r}; choose from {', '.join(LANES)}", 2)
@@ -539,7 +565,8 @@ def _int_or_none(v: Any) -> int | None:
 
 def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
                         *, max_num_seqs: int | None = None,
-                        extended: dict[str, Any] | None = None) -> list[str]:
+                        extended: dict[str, Any] | None = None,
+                        long_decode: dict[str, Any] | None = None) -> list[str]:
     """Flags about *how* this was measured. Deliberately separate from the suite version,
     so a v2 row measured in chat-only portable mode is never compared to a strict one."""
     flags: list[str] = []
@@ -565,7 +592,6 @@ def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
         flags.append(f"lane_error:{lane}")
     if "concurrency" not in lanes:
         flags.append("concurrency_not_run")
-    pl = (plan or {}).get("lanes", {})
     # bitwidth_extended_depths is derived from the MEASURED DATA, not the plan: a bundle
     # that only ran their protocol depths must not carry the flag. Their raw rows carry no
     # status, so "measured" means: not a skip, and outside their protocol depths.
@@ -586,7 +612,10 @@ def comparability_flags(doc: dict[str, Any], plan: dict[str, Any] | None = None,
                             if isinstance(r, dict) and "skip" not in r]
     if ext_pre or ext_nd:
         flags.append("bitwidth_extended_depths")
-    if pl.get("long_decode"):
+    # bitwidth_long_decode_lane is derived from the measured data, not the plan:
+    # a default-on CLI that then recorded nothing must not flag a row as if the
+    # lane ran. (Same rule as bitwidth_extended_depths.)
+    if long_decode:
         flags.append("bitwidth_long_decode_lane")
     return sorted(set(flags))
 
@@ -626,7 +655,7 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
            long_decode: dict[str, Any] | None = None, plan: dict[str, Any] | None = None,
            notes: str | None = None, extended: dict[str, Any] | None = None,
            extended_json: str | Path | None = None) -> dict[str, Any]:
-    """Turn a SparkModelBench run directory into a bitwidth-lb.v1 row.
+    """Turn a SparkModelBench run directory into a bitwidth-lb.v1.1 row.
 
     Works for our own runs and for outside submissions that arrive in their format.
     Raw files are kept as produced; nothing here rewrites them.
@@ -739,12 +768,14 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
                 if k in ext_nd and k not in merged:
                     merged[k] = ext_nd[k]
             measurements["needles"] = recompute_needles_headline(merged)
+    hl = headline_block(measurements)
     row = {
         "schema": ROW_SCHEMA,
         "row_id": None,
         "kind": "sparkmodelbench",
         "suite_version": SUITE_ID,
         "recorded_at": _dt_now(),
+        **hl,
         "provenance": {
             "channel": channel,
             "submitter": _clean_submitter(
@@ -755,7 +786,7 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
         "metadata": clean(meta),
         "measurements": clean(measurements),
         "comparability": {"flags": comparability_flags(doc, plan, max_num_seqs=max_num_seqs,
-                                                        extended=extended),
+                                                        extended=extended, long_decode=long_decode),
                           "suite_version": SUITE_ID,
                           "protocol_version": (doc.get("protocol") or {}).get("version")},
         "raw": {"dir": red.text(d.name) or None, "sha256sums": clean(sums),
@@ -771,6 +802,206 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
     }
     row["row_id"] = row_id(row)
     return row
+
+
+def _measured_depths(meas: dict[str, Any]) -> set[int]:
+    """Token depths that actually produced a measured row (not skip/unsupported)."""
+    out: set[int] = set()
+    for src in ((meas.get("prefill") or {}), (meas.get("long_decode") or {})):
+        for depth, r in src.items():
+            d = _int_or_none(depth)
+            if d is not None and isinstance(r, dict) and r.get("status") == "measured":
+                out.add(d)
+    for depth, r in ((meas.get("needles") or {}).get("depths") or {}).items():
+        d = _int_or_none(depth)
+        if d is not None and isinstance(r, dict) and r.get("status") == "measured":
+            out.add(d)
+    return out
+
+
+def headline_block(meas: dict[str, Any]) -> dict[str, Any]:
+    """Four LC-4 headline fields from the largest measured depth ≥ HEADLINE_MIN_DEPTH.
+
+    decode tok/s comes from the long_decode lane at that depth; TTFT from cold
+    prefill (falling back to long_decode TTFT); needle pass is passed/total at
+    that depth. A metric that was not measured at the headline depth is null,
+    never guessed. Nothing measured at ≥ 262144 → all four fields null (the
+    row has no headline and must not be published as one).
+    """
+    empty = {k: None for k in HEADLINE_FIELDS}
+    candidates = {d for d in _measured_depths(meas) if d >= HEADLINE_MIN_DEPTH}
+    if not candidates:
+        return empty
+    depth = max(candidates)
+    key = str(depth)
+    ld = (meas.get("long_decode") or {}).get(key) or {}
+    pre = (meas.get("prefill") or {}).get(key) or {}
+    nd = ((meas.get("needles") or {}).get("depths") or {}).get(key) or {}
+    decode = ld.get("tokens_s") if isinstance(ld, dict) and ld.get("status") == "measured" else None
+    ttft = None
+    if isinstance(pre, dict) and pre.get("status") == "measured":
+        ttft = (pre.get("cold") or {}).get("ttft_s")
+    if not _num(ttft) and isinstance(ld, dict) and ld.get("status") == "measured":
+        ttft = ld.get("ttft_s")
+    needle = None
+    if (isinstance(nd, dict) and nd.get("status") == "measured"
+            and _num(nd.get("passed")) and _num(nd.get("total")) and nd["total"]):
+        needle = round(float(nd["passed"]) / float(nd["total"]), 6)
+    return {
+        "headline_context": depth,
+        "decode_tok_s_at_headline": decode if _num(decode) else None,
+        "ttft_s_at_headline": ttft if _num(ttft) else None,
+        "needle_pass_at_headline": needle,
+    }
+
+
+def sort_by_headline(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Default leaderboard order: decode tok/s at headline depth, descending.
+
+    Rows with no headline (null decode) sink. Stable for equal keys.
+    """
+    def key(r: dict[str, Any]) -> tuple[int, float]:
+        v = r.get(HEADLINE_SORT_KEY)
+        return (1, float(v)) if _num(v) else (0, 0.0)
+    return sorted(rows, key=key, reverse=True)
+
+
+def _fmt_num(v: Any, digits: int = 3) -> str:
+    if not _num(v):
+        return "—"
+    if isinstance(v, int) or (isinstance(v, float) and v == int(v) and abs(v) >= 10):
+        return str(int(v))
+    return f"{float(v):.{digits}f}".rstrip("0").rstrip(".")
+
+
+def _fmt_depth(d: int) -> str:
+    if d >= 1_048_576 and d % 1_048_576 == 0:
+        return f"{d // 1_048_576}M ({d})"
+    if d >= 1024:
+        k = d / 1024
+        label = f"{int(k)}K" if k == int(k) else f"{k:g}K"
+        return f"{label} ({d})"
+    return str(d)
+
+
+def render_report(row: dict[str, Any]) -> str:
+    """Bitwidth REPORT.md: long-context table first, short context under Secondary.
+
+    Their CARD.md is left untouched (AGPL harness output). This report is ours and
+    is what AgentOS jobs and article writers lead with. See docs/REPORTING.md.
+    """
+    md = row.get("metadata") or {}
+    model = (md.get("model") or {}).get("id") or "unknown-model"
+    served = (md.get("serving") or {}).get("served_context")
+    meas = row.get("measurements") or {}
+    hl_ctx = row.get("headline_context")
+    lines: list[str] = []
+    lines.append(f"# Long-context headline — {model}")
+    lines.append("")
+    lines.append("Long context is the performance standard (Wes, 7 Dec 2026). Every report")
+    lines.append("leads with 262,144 tokens minimum, plus 512K / 1M where the endpoint served")
+    lines.append("them. Short-context decode and multi-stream sit under **Secondary: short")
+    lines.append("context**. Numbers below are from this row; they are not a substitute for")
+    lines.append("the harness CARD.md.")
+    lines.append("")
+    if _num(hl_ctx):
+        lines.append(f"**Headline depth:** {_fmt_depth(int(hl_ctx))}  ·  "
+                     f"decode {_fmt_num(row.get('decode_tok_s_at_headline'))} tok/s  ·  "
+                     f"TTFT {_fmt_num(row.get('ttft_s_at_headline'))} s  ·  "
+                     f"needle pass {_fmt_num(row.get('needle_pass_at_headline'), 4)}")
+    else:
+        lines.append("**No headline.** Nothing was measured at depth ≥ 262,144. This row must "
+                     "not be published as a long-context result.")
+    if _num(served):
+        lines.append(f"**Served context:** {int(served):,}  ·  **max_num_seqs:** "
+                     f"{(md.get('serving') or {}).get('max_num_seqs') or 'unknown'}")
+    lines.append("")
+    lines.append("## Long context")
+    lines.append("")
+    lines.append("| depth | TTFT (s) | prefill tok/s | decode tok/s | needle pass |")
+    lines.append("|-------|----------|---------------|--------------|-------------|")
+    depths: set[int] = set()
+    for src in ((meas.get("prefill") or {}), (meas.get("long_decode") or {})):
+        for k in src:
+            d = _int_or_none(k)
+            if d is not None and d >= LONG_DEPTH_MIN:
+                depths.add(d)
+    for k in ((meas.get("needles") or {}).get("depths") or {}):
+        d = _int_or_none(k)
+        if d is not None and d >= LONG_DEPTH_MIN:
+            depths.add(d)
+    # Always show the canonical long-context ladder so 512K/1M appear even when
+    # unsupported, rather than disappearing from the table.
+    depths.update(d for d in (*LONG_DECODE_DEPTHS, *EXT_PREFILL_DEPTHS, 262_144) if d >= LONG_DEPTH_MIN)
+    for d in sorted(depths):
+        key = str(d)
+        pre = (meas.get("prefill") or {}).get(key) or {}
+        ld = (meas.get("long_decode") or {}).get(key) or {}
+        nd = ((meas.get("needles") or {}).get("depths") or {}).get(key) or {}
+        mark = " ← headline" if _num(hl_ctx) and d == int(hl_ctx) else ""
+        ttft = "—"
+        pret = "—"
+        if isinstance(pre, dict) and pre.get("status") == "measured":
+            ttft = _fmt_num((pre.get("cold") or {}).get("ttft_s"))
+            pret = _fmt_num((pre.get("cold") or {}).get("tokens_s"))
+        elif isinstance(pre, dict) and pre.get("status") in ("unsupported", "skipped", "error"):
+            ttft = pre.get("status") or "—"
+        if ttft == "—" and isinstance(ld, dict) and ld.get("status") == "measured":
+            ttft = _fmt_num(ld.get("ttft_s"))
+        dec = "—"
+        if isinstance(ld, dict) and ld.get("status") == "measured":
+            dec = _fmt_num(ld.get("tokens_s"))
+        elif isinstance(ld, dict) and ld.get("status") in ("unsupported", "skipped", "error"):
+            dec = ld.get("status") or "—"
+        needle = "—"
+        if isinstance(nd, dict) and nd.get("status") == "measured" and _num(nd.get("passed")) and _num(nd.get("total")):
+            needle = f"{int(nd['passed'])}/{int(nd['total'])}"
+        elif isinstance(nd, dict) and nd.get("status") in ("unsupported", "skipped", "error"):
+            needle = nd.get("status") or "—"
+        lines.append(f"| {_fmt_depth(d)}{mark} | {ttft} | {pret} | {dec} | {needle} |")
+    lines.append("")
+    flags = (row.get("comparability") or {}).get("flags") or []
+    if flags:
+        lines.append("Comparability flags: `" + "`, `".join(flags) + "`.")
+        lines.append("")
+    lines.append("## Secondary: short context")
+    lines.append("")
+    lines.append("Short-context decode (RigMark short prompts) and multi-stream numbers are")
+    lines.append("secondary. They must not lead a report, a leaderboard row, or an article.")
+    lines.append("")
+    dec = meas.get("decode") or {}
+    if dec:
+        lines.append("### Decode (short prompts)")
+        lines.append("")
+        lines.append("| workload | tok/s | time to last (s) |")
+        lines.append("|----------|-------|------------------|")
+        for name, rec in dec.items():
+            if not isinstance(rec, dict):
+                continue
+            lines.append(f"| {name} | {_fmt_num(rec.get('tokens_s'))} | {_fmt_num(rec.get('last_s'))} |")
+        lines.append("")
+    conc = meas.get("concurrency") or {}
+    if conc:
+        lines.append("### Multi-stream")
+        lines.append("")
+        lines.append("| streams | aggregate tok/s | per-stream tok/s | per-stream TTFT (s) |")
+        lines.append("|---------|-----------------|------------------|---------------------|")
+        for name, rec in conc.items():
+            if not isinstance(rec, dict):
+                continue
+            lines.append(f"| {name} | {_fmt_num(rec.get('aggregate_tokens_s'))} | "
+                         f"{_fmt_num(rec.get('stream_tokens_s'))} | {_fmt_num(rec.get('stream_ttft_s'))} |")
+        lines.append("")
+    c4 = meas.get("c4") or {}
+    if c4:
+        lines.append("C4 (staggered four-stream field guide) was run; see CARD.md / measurements.c4.")
+        lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append(f"schema `{row.get('schema')}`  ·  suite `{row.get('suite_version')}`  ·  "
+                 f"row `{row.get('row_id')}`  ·  see docs/REPORTING.md")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def row_id(row: dict[str, Any]) -> str:
@@ -965,8 +1196,8 @@ def validate_row(row: dict[str, Any]) -> list[str]:
             errs.append(f"missing {k}")
         elif not isinstance(row[k], t):
             errs.append(f"{k} must be {t.__name__}")
-    if row.get("schema") != ROW_SCHEMA:
-        errs.append(f"schema must be {ROW_SCHEMA}, got {row.get('schema')!r}")
+    if row.get("schema") not in ROW_SCHEMAS:
+        errs.append(f"schema must be one of {', '.join(ROW_SCHEMAS)}, got {row.get('schema')!r}")
     if row.get("kind") not in _KINDS:
         errs.append(f"kind must be one of {sorted(_KINDS)}")
     if not re.fullmatch(r"lb-[0-9a-f]{16}", str(row.get("row_id"))):
@@ -1052,6 +1283,23 @@ def validate_row(row: dict[str, Any]) -> list[str]:
             errs.append(f"measurements.long_decode[{depth}].status must be one of {sorted(_DEPTH_STATUS)}")
         if r.get("status") == "measured" and not _num(r.get("tokens_s")):
             errs.append(f"measurements.long_decode[{depth}].tokens_s is required for a measured depth")
+
+    # LC-4: v1.1 rows must carry a headline taken from the largest measured depth
+    # ≥ 262144. A v1 row (already published) is not required to have one.
+    if row.get("schema") in ROW_SCHEMAS and row.get("schema") != "bitwidth-lb.v1":
+        hl = row.get("headline_context")
+        if not _num(hl) or int(hl) < HEADLINE_MIN_DEPTH:
+            errs.append("headline_context is required on a bitwidth-lb.v1.1 row "
+                        f"(largest measured depth ≥ {HEADLINE_MIN_DEPTH}); this row has no "
+                        "headline and must not be published as one")
+        else:
+            derived = headline_block(meas)
+            if derived.get("headline_context") != int(hl):
+                errs.append(f"headline_context {hl} does not match the largest measured "
+                            f"depth ≥ {HEADLINE_MIN_DEPTH} ({derived.get('headline_context')})")
+            for k in HEADLINE_FIELDS:
+                if k not in row:
+                    errs.append(f"{k} is required on a bitwidth-lb.v1.1 row")
 
     comp = row.get("comparability") or {}
     if not isinstance(comp.get("flags"), list) or any(not isinstance(f, str) for f in comp.get("flags") or []):

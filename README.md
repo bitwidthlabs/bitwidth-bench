@@ -12,6 +12,7 @@ AGPL-3.0 submodule we never edit. Python 3.9+ for the runner, no dependencies.
 - Why this suite: [`REPLACE-VS-IMPROVE.md`](REPLACE-VS-IMPROVE.md)
 - License position (AGPL-3.0): [`docs/LICENSE-SPARK.md`](docs/LICENSE-SPARK.md)
 - Leaderboard row contract: [`docs/LEADERBOARD-IMPORT.md`](docs/LEADERBOARD-IMPORT.md)
+- Reporting rule (long context is the headline): [`docs/REPORTING.md`](docs/REPORTING.md)
 
 ## SparkModelBench lanes (the core suite)
 
@@ -19,15 +20,19 @@ AGPL-3.0 submodule we never edit. Python 3.9+ for the runner, no dependencies.
 git submodule update --init --recursive      # vendor/sparkmodelbench @ a90736ba + RigMark pins
 bitwidth-bench spark-run --base-url http://127.0.0.1:8000 --model NAME \
     --metadata appliance.json --served-context 264192 --max-num-seqs 8 \
-    --out-dir runs/qwen-256k --row runs/qwen-256k.row.json --long-decode
+    --out-dir runs/qwen-256k --row runs/qwen-256k.row.json
+    # long_decode + 512K/1M extension depths are on by default
+    # (opt out: --no-long-decode / --no-extended-depths)
 bitwidth-bench spark-ingest their-run --served-context 264192 --max-num-seqs 8 \
     --channel community --submitter their-handle --row their-run.row.json
 bitwidth-bench lb-validate runs/qwen-256k.row.json
 ```
 
 - `spark-run` launches the **pinned** harness (`vendor/sparkmodelbench/run.py`) as a subprocess
-  and ingests their `result.json` / `CARD.md` / `SHA256SUMS` into a `bitwidth-lb.v1` row. Their
-  raw files are kept as produced; we never rewrite them.
+  and ingests their `result.json` / `CARD.md` / `SHA256SUMS` into a `bitwidth-lb.v1.1` row
+  (headline block: largest measured depth ≥ 262,144). Their raw files are kept as produced; we
+  never rewrite them. `--row` also writes a sibling `REPORT.md` that leads with the long-context
+  table; see [`docs/REPORTING.md`](docs/REPORTING.md).
 - `spark-ingest` accepts an outside submission in the same format, with provenance
   (`--channel`, `--submitter`, `--submitter-contact`, `--submitter-url`).
 - **Context rule:** a real run refuses to start below **264,192** served context
@@ -40,14 +45,14 @@ bitwidth-bench lb-validate runs/qwen-256k.row.json
   ≥ 1,050,624 for needles at 1M) and are recorded `unsupported` on a server that cannot
   serve them. `--dry-run` prints the pin, the plan and the exact command, and sends
   nothing.
-- Lanes: `decode,prefill,c4,quality,needles,fidelity` by default; name `concurrency` for
-  RigMark's 1/2/4/8 sweep. `--long-decode` adds our lane (decode tok/s and TTFT at
-  128K/256K/512K/1M) — Bitwidth's, flagged as an extension, as are prefill 512K/1M and needles
-  256K/512K/1M. `--extended-depths` measures the 512K/1M prefill and needles extension depths
-  with the pinned harness's own bench functions and merges them into the run's `result.json`
-  before ingest; depths above the served context are recorded `unsupported`, never dropped.
-  The `bitwidth_extended_depths` flag is derived from the *measured* rows, so a bundle that
-  only ran their protocol depths never carries it.
+- Lanes: `decode,prefill,c4,quality,needles,fidelity` plus Bitwidth `long_decode` by default;
+  name `concurrency` for RigMark's 1/2/4/8 sweep. `long_decode` (decode tok/s and TTFT at
+  128K/256K/512K/1M) and the 512K/1M prefill + needles extension depths are **on by default**
+  — long context is the headline, not an opt-in. `--no-long-decode` / `--no-extended-depths`
+  opt out. Extension depths are measured with the pinned harness's own bench functions and
+  merged in memory; their `result.json` is never rewritten. Depths above the served context
+  are recorded `unsupported`, never dropped. The `bitwidth_extended_depths` /
+  `bitwidth_long_decode_lane` flags are derived from the *measured* rows.
 - `check_pin()` refuses a run when the submodule is not at the pinned sha, when the nested
   RigMark checkouts do not match their gitlinks, or when their tree is dirty.
 - Rows are **not** submitted by `submit`: the leaderboard API has no v2 endpoint yet. Hand them

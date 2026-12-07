@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.0 - 2026-12-07
+
+Long context is the default headline (Wes, 7 Dec 2026). Every report, row and
+article leads with 262K minimum, plus 512K/1M where served. Short context is
+secondary. Rule: [`docs/REPORTING.md`](docs/REPORTING.md).
+
+- **Default run set.** `spark-run` now includes the Bitwidth `long_decode` lane
+  and the 512K/1M prefill + needles extension depths unless you pass
+  `--no-long-decode` / `--no-extended-depths`. Their `run.py` still never sees
+  `long_decode`. A real run still refuses to start below `recommended_context()`
+  (264,192).
+- **Leaderboard schema `bitwidth-lb.v1.1`.** Four headline fields, taken from
+  the largest measured depth ≥ 262,144: `headline_context`,
+  `decode_tok_s_at_headline`, `ttft_s_at_headline`, `needle_pass_at_headline`.
+  Default sort key is decode at headline depth. `bitwidth-lb.v1` rows already
+  recorded remain valid without the block. Schema:
+  [`schema/leaderboard.v1.schema.json`](schema/leaderboard.v1.schema.json).
+- **REPORT.md.** `spark-run` / `spark-ingest --row` write a Bitwidth report
+  whose first section is the long-context table (depth, TTFT, prefill tok/s,
+  decode tok/s, needle pass). Short-context decode and multi-stream sit under
+  `Secondary: short context`. Their AGPL `CARD.md` is not rewritten.
+- `submit` refuses both `bitwidth-lb.v1` and `bitwidth-lb.v1.1` rows (still no
+  v2 site endpoint).
+
 ## 1.0.0 - 2026-12-06
 
 SparkModelBench becomes the core of bitwidth-bench instead of an add-on lane. Their pinned

@@ -1,17 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bitwidth.ai/schema/leaderboard.v1.json",
-  "title": "bitwidth-lb.v1",
-  "description": "One row of the Bitwidth.AI model benchmark leaderboard. Accepts (a) our own runs and (b) outside submissions in SparkModelBench result.json format, imported by `bitwidth-bench spark-ingest`. Comparability lives in comparability.flags and is never folded into suite_version, so a suite-v0/v1 llama.cpp number, a published SparkModelBench number and a Bitwidth-extended long-context number can sit in the same table without being silently ranked against each other. Old results keep the suite version they were measured under.",
+  "title": "bitwidth-lb.v1 / bitwidth-lb.v1.1",
+  "description": "One row of the Bitwidth.AI model benchmark leaderboard. Accepts (a) our own runs and (b) outside submissions in SparkModelBench result.json format, imported by `bitwidth-bench spark-ingest`. bitwidth-lb.v1.1 (the current producer) adds the four headline fields taken from the largest measured depth of at least 262144; the default sort key is decode_tok_s_at_headline. bitwidth-lb.v1 rows already recorded remain valid without those fields. Comparability lives in comparability.flags and is never folded into suite_version, so a suite-v0/v1 llama.cpp number, a published SparkModelBench number and a Bitwidth-extended long-context number can sit in the same table without being silently ranked against each other. Old results keep the suite version they were measured under. Long context is the headline (Wes, 7 Dec 2026); short-context numbers are secondary.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "row_id", "kind", "suite_version", "recorded_at", "provenance", "metadata", "measurements", "comparability", "raw"],
   "properties": {
-    "schema": {"const": "bitwidth-lb.v1"},
+    "schema": {"enum": ["bitwidth-lb.v1", "bitwidth-lb.v1.1"], "description": "v1.1 is the current producer (headline block required). v1 rows already recorded remain importable."},
     "row_id": {"type": "string", "pattern": "^lb-[0-9a-f]{16}$", "description": "Deterministic over kind + model id + harness sha + trial + result.json sha256, so re-importing the same bundle does not create a second row."},
     "kind": {"enum": ["sparkmodelbench", "bitwidth-suite"], "description": "sparkmodelbench = a run of the pinned Enntity harness (ours or theirs). bitwidth-suite = one of our own tests they do not cover (e.g. the llama-bench suite-v0/v1 records)."},
     "suite_version": {"enum": ["bitwidth-suite-v0", "bitwidth-suite-v1", "bitwidth-suite-v2"], "description": "Which frozen protocol produced this row. v2 is SparkModelBench protocol v2 as the core suite. Never encodes how clean a run was: that is comparability.flags."},
     "recorded_at": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+    "headline_context": {"type": ["integer", "null"], "minimum": 262144, "description": "Largest measured token depth of at least 262144. Null on a v1 row, or on a v1.1 row that has no long-context measurement (that row must not be published as a headline). Default leaderboard grouping key."},
+    "decode_tok_s_at_headline": {"type": ["number", "null"], "description": "Decode tok/s at headline_context (long_decode lane). Default leaderboard SORT key, descending. Null if long_decode was not measured at that depth."},
+    "ttft_s_at_headline": {"type": ["number", "null"], "description": "TTFT in seconds at headline_context (cold prefill, else long_decode TTFT). Null if neither was measured at that depth."},
+    "needle_pass_at_headline": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Needle pass rate (passed/total) at headline_context. Null if needles were not measured at that depth."},
     "provenance": {
       "type": "object",
       "additionalProperties": false,
@@ -145,6 +149,15 @@
         "properties": {
           "metadata": {"properties": {"serving": {"properties": {"served_context": {"type": "integer", "minimum": 264192}}, "required": ["served_context"]}}, "required": ["serving"]},
           "provenance": {"properties": {"submitter": {"type": "object"}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"schema": {"const": "bitwidth-lb.v1.1"}}, "required": ["schema"]},
+      "then": {
+        "required": ["headline_context", "decode_tok_s_at_headline", "ttft_s_at_headline", "needle_pass_at_headline"],
+        "properties": {
+          "headline_context": {"type": "integer", "minimum": 262144, "description": "Required on v1.1: the largest measured depth of at least 262144. A row with nothing measured there has no headline and must not be published as one."}
         }
       }
     }
