@@ -653,11 +653,94 @@ def test_cli_extended_depths_keeps_result_json_and_verifies(tmp_path, capsys, mo
         assert "262144" in nd["depths"] and nd["depths"]["262144"]["extension"] is True
         assert spark.validate_row(row) == []
         assert "bitwidth_extended_depths" in row["comparability"]["flags"]
-        # and the bundle stays re-ingestable: spark-ingest on the same dir exits 0
+        # and the bundle stays re-ingestable: spark-ingest on the same dir must produce
+        # the SAME row, not just exit 0 (R3-1: asserting only the exit code is exactly
+        # the hole that let the extension rows silently drop on re-import).
         code = cli.main(["spark-ingest", str(out_dir), "--served-context", "1048576",
                          "--max-num-seqs", "4", "--channel", "community",
                          "--submitter", "someone", "--row", str(tmp_path / "row2.json")])
         assert code == 0, capsys.readouterr().err
+        row2 = json.loads((tmp_path / "row2.json").read_text())
+        assert row2["measurements"] == row["measurements"]
+        assert row2["comparability"]["flags"] == row["comparability"]["flags"]
+        assert row2["row_id"] == row["row_id"]
+        assert "524288" in row2["measurements"]["prefill"]
+        assert "bitwidth_extended_depths" in row2["comparability"]["flags"]
+
+
+def test_ingest_refuses_tampered_extension_file(tmp_path):
+    """R3-1: an extension file whose sha256 does not match SHA256SUMS is refused,
+    not partially merged."""
+    d = make_run_dir(tmp_path)
+    ext = {"prefill": _fake_ext_pre(), "needles": _fake_ext_nd()}
+    (d / "bitwidth-extended-depths.json").write_text(json.dumps(ext, indent=2) + "\n")
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")
+    # tamper after the sums were written
+    (d / "bitwidth-extended-depths.json").write_text(
+        json.dumps({**ext, "note": "tampered"}, indent=2) + "\n")
+    with pytest.raises(BenchFailure) as e:
+        spark.ingest(d, served_context=1_048_576,
+                     extended_json=d / "bitwidth-extended-depths.json")
+    assert "not listed in" in str(e.value) or "refused" in str(e.value)
+
+
+def test_ingest_refuses_extension_file_not_in_sums(tmp_path):
+    """R3-1: an extension file with no SHA256SUMS entry at all is refused."""
+    d = make_run_dir(tmp_path)
+    ext = {"prefill": _fake_ext_pre(), "needles": _fake_ext_nd()}
+    (d / "bitwidth-extended-depths.json").write_text(json.dumps(ext, indent=2) + "\n")
+    with pytest.raises(BenchFailure) as e:
+        spark.ingest(d, served_context=1_048_576,
+                     extended_json=d / "bitwidth-extended-depths.json")
+    assert "not listed in" in str(e.value)
+
+
+def test_row_id_differs_with_and_without_extension_rows(tmp_path):
+    """R3-1: a bundle with extension rows and one without can never collide."""
+    d1 = make_run_dir(tmp_path / "a")
+    d2 = make_run_dir(tmp_path / "b")
+    ext = {"prefill": _fake_ext_pre(), "needles": _fake_ext_nd()}
+    (d2 / "bitwidth-extended-depths.json").write_text(json.dumps(ext, indent=2) + "\n")
+    spark.append_to_sums(d2, "bitwidth-extended-depths.json")
+    row1 = spark.ingest(d1, served_context=1_048_576)
+    row2 = spark.ingest(d2, served_context=1_048_576,
+                        extended_json=d2 / "bitwidth-extended-depths.json")
+    assert row1["row_id"] != row2["row_id"]
+
+
+def test_append_to_sums_unwritable_is_clean_benchfailure(tmp_path):
+    """R3-2: an unwritable SHA256SUMS must fail with a named BenchFailure, not a raw
+    PermissionError traceback."""
+    d = make_run_dir(tmp_path)
+    (d / "bitwidth-extended-depths.json").write_text("{}\n")
+    (d / "SHA256SUMS").chmod(0o444)
+    try:
+        with pytest.raises(BenchFailure) as e:
+            spark.append_to_sums(d, "bitwidth-extended-depths.json")
+        assert "SHA256SUMS" in str(e.value)
+    finally:
+        (d / "SHA256SUMS").chmod(0o644)
+
+
+def test_cli_main_catches_oserror_with_distinct_exit(tmp_path, capsys, monkeypatch):
+    """R3-2: main() turns a raw OSError (e.g. PermissionError on SHA256SUMS) into a
+    named message and a distinct exit code, with no traceback."""
+    from bitwidth_bench import cli
+
+    d = make_run_dir(tmp_path)
+    (d / "SHA256SUMS").chmod(0o444)
+    try:
+        def _boom(*a, **kw):
+            raise PermissionError(13, "Permission denied", str(d / "SHA256SUMS"))
+        monkeypatch.setattr(spark, "ingest", _boom)
+        code = cli.main(["spark-ingest", str(d), "--served-context", "1048576",
+                         "--channel", "community", "--submitter", "someone"])
+        err = capsys.readouterr().err
+        assert code == 5
+        assert "SHA256SUMS" in err and "Permission denied" in err
+        assert "Traceback" not in err
+    finally:
+        (d / "SHA256SUMS").chmod(0o644)
 
 
 def _fake_run_spark(kw: dict, tmp_path: Path) -> dict:

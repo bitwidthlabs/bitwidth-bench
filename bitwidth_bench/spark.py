@@ -399,7 +399,15 @@ def append_to_sums(out_dir: Path, rel: str) -> None:
     sums = d / "SHA256SUMS"
     existing = sums.read_text().splitlines() if sums.is_file() else []
     if not any(l.strip().endswith(rel) for l in existing):
-        sums.write_text("".join(l + "\n" for l in existing) + line)
+        try:
+            sums.write_text("".join(l + "\n" for l in existing) + line)
+        except OSError as e:
+            # R3-2: a read-only or otherwise unwritable SHA256SUMS must fail with a
+            # clean, named error (and a distinct exit code), not a raw PermissionError
+            # traceback at the end of a multi-hour run.
+            raise BenchFailure(
+                f"cannot update {sums}: {e.strerror or e} — the bundle's SHA256SUMS must list "
+                f"{rel} to stay re-ingestable; make the file writable and re-run", 5) from e
 
 
 def _safe_rel(f: Path, d: Path) -> str:
@@ -616,7 +624,8 @@ def _clean_submitter(sub: dict[str, Any] | None, red: Redactor) -> dict[str, Any
 def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | None = None,
            submitter: dict[str, Any] | None = None, channel: str = "lab",
            long_decode: dict[str, Any] | None = None, plan: dict[str, Any] | None = None,
-           notes: str | None = None, extended: dict[str, Any] | None = None) -> dict[str, Any]:
+           notes: str | None = None, extended: dict[str, Any] | None = None,
+           extended_json: str | Path | None = None) -> dict[str, Any]:
     """Turn a SparkModelBench run directory into a bitwidth-lb.v1 row.
 
     Works for our own runs and for outside submissions that arrive in their format.
@@ -626,7 +635,40 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
     its measured prefill/needles rows are merged into the row's measurements in
     memory, and the needles headline is recomputed from the merged depths so the
     published pass rate always equals the sum of the measured depths.
+
+    *extended_json* loads that block from a file (spark-ingest's path). The file's
+    sha256 is verified against the bundle's SHA256SUMS before it is merged — the
+    same fail-closed rule as every other file in the bundle. A bundle whose
+    extension file does not match the sums is refused, not partially merged.
     """
+    if extended_json is not None:
+        ej = Path(extended_json)
+        if not ej.is_file():
+            raise BenchFailure(f"{ej}: extension-depths file not found", 2)
+        try:
+            extended = json.loads(ej.read_text())
+        except json.JSONDecodeError as e:
+            raise BenchFailure(f"{ej}: not valid JSON: {e}", 2) from e
+        if not isinstance(extended, dict):
+            raise BenchFailure(f"{ej}: extension-depths block must be a JSON object", 2)
+        # Fail closed: the extension file's digest must be listed in the bundle's
+        # SHA256SUMS with a matching sha256 — the same rule as every other file in
+        # the bundle. A bundle whose extension file does not match the sums is
+        # refused, not partially merged. (The row's own SHA256SUMS verification,
+        # with --allow-unverified-sums, still applies to the rest of the bundle.)
+        ext_sha = sha256_file(ej)
+        sums_path = Path(out_dir) / "SHA256SUMS"
+        if not sums_path.is_file():
+            raise BenchFailure(
+                f"{ej}: {sums_path} is missing — the extension-depths file has no "
+                "SHA256SUMS proof and the bundle is refused", 2)
+        d = Path(out_dir).resolve()
+        if not any((m := re.match(r"([0-9a-f]{64})\s+\*?(.+)$", l.strip()))
+                   and m.group(1) == ext_sha and (d / m.group(2).strip()).resolve() == ej.resolve()
+                   for l in sums_path.read_text().splitlines()):
+            raise BenchFailure(
+                f"{ej}: sha256 {ext_sha[:12]}… is not listed in {sums_path} — "
+                "a tampered or incomplete bundle is refused, not partially merged", 2)
     d = Path(out_dir)
     rp = d / "result.json"
     if not rp.is_file():
@@ -734,9 +776,12 @@ def ingest(out_dir: Path, *, served_context: int | None, max_num_seqs: int | Non
 def row_id(row: dict[str, Any]) -> str:
     """Deterministic id: same inputs, same id, so a re-import does not duplicate a row."""
     md = row.get("metadata") or {}
+    # R3-1: the extension-depths fingerprint participates in the id, so a bundle with
+    # 512K/1M rows and one without can never collide under the same row_id.
     src = "|".join([str(row.get("kind")), str((md.get("model") or {}).get("id")),
                     str((md.get("harness") or {}).get("upstream_sha")), str(md.get("trial")),
-                    str((row.get("raw") or {}).get("result_json_sha256"))[:16]])
+                    str((row.get("raw") or {}).get("result_json_sha256"))[:16],
+                    str((row.get("raw") or {}).get("extended_depths_sha256"))])
     return "lb-" + hashlib.sha256(src.encode()).hexdigest()[:16]
 
 

@@ -84,13 +84,14 @@ leaderboard stays labeled with the suite version it was measured under.
 - `MIN_SERVED_CONTEXT = 262144`. A real `spark-run` below that refuses to start (exit 2);
   `--dry-run` prints the plan instead. `validate_row` rejects any `sparkmodelbench` row whose
   recorded served context is under 262,144, so a sub-minimum number cannot be imported either.
-- `recommended_context()` returns **262,152**, not 262,144. RigMark checks `depth + 8` for
+- `recommended_context()` returns **264,192**, not 262,144. RigMark checks `depth + 8` for
   prefill and `depth + 2048` (their needles `max_tokens`) against the context limit, so a server
-  at exactly 262,144 silently skips the 256K prefill depth. Serve at or above 262,152 when the
-  whole published protocol must actually run; a row that skipped a depth carries
-  `prefill_skipped:<depth>` / `needles_skipped:<depth>`. To also run our **extension** depths at
-  256K you need more headroom again: the 256K needle depth needs served context ≥ 264,192
-  (262,144 + 2,048) and `long_decode` at 256K needs ≥ 262,272 (262,144 + 128).
+  at exactly 262,144 silently skips the 256K prefill depth, and our **extension** 256K needle
+  depth needs the full 2,048 of headroom. Serve at or above 264,192 when the whole published
+  protocol — including the extension depths — must actually run; a row that skipped a depth
+  carries `prefill_skipped:<depth>` / `needles_skipped:<depth>`. `enforce_context_rule`
+  refuses 262,144, 262,152 and 264,191 and allows 264,192. `long_decode` at 256K needs
+  ≥ 262,272 (262,144 + 128), which 264,192 also covers.
 - Every depth above the served max is recorded as `status: "unsupported"` **with a reason**,
   never left absent and never estimated.
 - `max_num_seqs` is recorded next to the served context on every row. A row without it carries

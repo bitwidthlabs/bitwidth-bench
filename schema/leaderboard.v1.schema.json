@@ -131,7 +131,7 @@
         "sha256sums": {"type": "object", "additionalProperties": false, "required": ["verified"], "properties": {"verified": {"type": "boolean"}, "reason": {"type": ["string", "null"]}, "checked": {"type": "integer"}, "bad": {"type": "array", "items": {"type": "string"}}}, "description": "Their SHA256SUMS, actually checked at import. A false verified is a review flag, never a silent pass."},
         "result_json_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "card_md_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
-          "extended_depths_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "Fingerprint of bitwidth-extended-depths.json (the Bitwidth 512K/1M extension block, kept separate from their result.json). Null when the run did not use --extended-depths."},
+        "extended_depths_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "Fingerprint of bitwidth-extended-depths.json (the Bitwidth 512K/1M extension block, kept separate from their result.json). Null when the run did not use --extended-depths."},
         "files": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": ["integer", "null"]}}}},
         "retention": {"type": ["string", "null"]}
       }

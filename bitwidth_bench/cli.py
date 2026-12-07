@@ -472,9 +472,17 @@ def cmd_spark_ingest(a: argparse.Namespace) -> int:
     long_decode = None
     if a.long_decode_json:
         long_decode = json.loads(Path(a.long_decode_json).read_text())
+    # R3-1: a bundle that carries bitwidth-extended-depths.json beside result.json must
+    # re-import with the same measurements and flags as spark-run produced. The default
+    # is the file in the bundle dir (the retention note already promises it is there);
+    # --extended-depths-json overrides it. ingest() verifies its sha256 against
+    # SHA256SUMS before merging, so a tampered file is refused, not partially merged.
+    extended_json = getattr(a, "extended_depths_json", None)
+    if extended_json is None and (Path(a.dir) / "bitwidth-extended-depths.json").is_file():
+        extended_json = str(Path(a.dir) / "bitwidth-extended-depths.json")
     row = spark.ingest(Path(a.dir), served_context=served, max_num_seqs=a.max_num_seqs,
                        submitter=submitter, channel=a.channel, long_decode=long_decode, plan=plan,
-                       notes=a.description)
+                       notes=a.description, extended_json=extended_json)
     errs = spark.validate_row(row)
     text = json.dumps(row, indent=2)
     if a.row:
@@ -706,6 +714,9 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--submitter-contact", help="how we reached them (handle or email), recorded verbatim")
     g.add_argument("--submitter-url", help="link to their published run or PR")
     g.add_argument("--long-decode-json", help="merge a saved Bitwidth long_decode block into the row")
+    g.add_argument("--extended-depths-json",
+                   help="Bitwidth extension-depths block to merge (default: "
+                        "bitwidth-extended-depths.json beside result.json, when present)")
     g.add_argument("--description", help="notes for the row")
     g.add_argument("--row", help="write the row here (default: print)")
     g.add_argument("--allow-unverified-sums", action="store_true",
@@ -739,6 +750,12 @@ def main(argv: list[str] | None = None) -> int:
     except subprocess.TimeoutExpired as e:
         _err(f"timed out after {e.timeout}s: {e.cmd if isinstance(e.cmd, str) else 'subprocess'}")
         return 124
+    except OSError as e:
+        # R3-2: a read-only file (e.g. SHA256SUMS) must end the command with a named,
+        # clean error and a distinct exit code — never a raw PermissionError traceback
+        # after a multi-hour run.
+        _err(f"cannot access {getattr(e, 'filename', None) or 'a file'}: {e.strerror or e}")
+        return 5
 
 
 if __name__ == "__main__":  # pragma: no cover
