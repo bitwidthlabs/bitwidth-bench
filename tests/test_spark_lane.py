@@ -438,6 +438,29 @@ def test_extended_prefill_measured_and_recorded_unsupported_above_limit():
     assert "skip" in out["1048576"] and "exceeds context limit" in out["1048576"]["skip"]
 
 
+def test_extended_needles_reach_the_endpoint_when_base_url_ends_in_v1():
+    """Regression (t_92f4c19f, 5090 F7 row, 2026-12-11).
+
+    _needles._ask appends "/v1/chat/completions" itself. measure_extended_needles was
+    handed the OpenAI base URL (…/v1) straight from --base-url and built /v1/v1/…, so
+    every extended-needle request died instantly and the lane reported 0/6 with
+    prompt_tokens_median null — a fabricated "model failed retrieval" that was really a
+    routing bug. The existing test only asserted total > 0, and run_needles counts
+    errored cases in total, so it passed either way.
+
+    A depth that actually reached the model has an integer prompt_tokens_median; an
+    all-error depth has null. That is the signal we assert on, for both URL shapes.
+    """
+    for suffix in ("", "/v1"):
+        with MockEndpoint() as srv:
+            out = spark.measure_extended_needles(srv.url + suffix, "mock-model", 1_048_576)
+        depths = out["depths"]
+        for d in ("262144", "524288"):
+            assert depths[d]["prompt_tokens_median"] is not None, (
+                f"base URL {srv.url + suffix!r}: extended needles at {d} never reached the "
+                f"endpoint (prompt_tokens_median is null — the /v1 double-prefix bug)")
+
+
 def test_extended_needles_measured_and_recorded_unsupported_above_limit():
     with MockEndpoint() as srv:
         out = spark.measure_extended_needles(srv.url, "mock-model", 1_048_576)

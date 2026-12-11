@@ -1071,9 +1071,16 @@ def measure_extended_needles(base_url: str, model: str, context_limit: int | Non
     """
     import sys as _sys
     _sys.path.insert(0, str(Path(VENDOR_DIR)))
+    _sys.path.insert(0, str(Path(VENDOR_DIR) / "upstream" / "rigmark"))
     import needles as _needles  # type: ignore[import-untyped]
+    from bench import normalise_base_url  # type: ignore[import-untyped]
 
     write = log or (lambda m: None)
+    # _needles._ask appends "/v1/chat/completions" itself, so it needs the server ROOT.
+    # Callers pass the OpenAI base URL (…/v1), which would produce /v1/v1/… and make
+    # every extended-needle request fail instantly as a 0/6 "measurement". Same
+    # normalisation measure_extended_prefill gets via _bench.validate_base_url.
+    base_url = normalise_base_url(base_url)
     ext_depths = depths or EXT_NEEDLE_DEPTHS
     prot = protocol()
     nd_settings = prot.get("needles", {})
