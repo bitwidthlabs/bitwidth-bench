@@ -412,28 +412,49 @@ def verify_sums(out_dir: Path) -> dict[str, Any]:
 
 
 def append_to_sums(out_dir: Path, rel: str) -> None:
-    """Append a file's sha256 line to the bundle's SHA256SUMS (idempotent).
+    """Make the bundle's SHA256SUMS list *rel* with its CURRENT digest (idempotent).
 
     Used when a Bitwidth-labelled file (bitwidth-extended-depths.json) is added to
     the run directory after their run.py wrote the sums: the proof must still cover
     every file on disk, so the new file is listed and the bundle stays re-ingestable.
     Their result.json is never touched.
+
+    Idempotent means "the sums end up describing the file that is on disk", not "leave
+    any line naming this path alone". A re-measured extension file replaces its own
+    stale line; matching on the path alone used to keep the OLD digest, and then
+    ingest() correctly refused the bundle ("sha256 … is not listed in SHA256SUMS") —
+    the fail-closed rule and the idempotence rule fought each other and the operator
+    lost the row. Only the Bitwidth-owned file is ever rewritten here, so this cannot
+    launder a tampered harness file: their result.json/CARD.md lines are left as-is,
+    and verify_sums() still reports a mismatch for any file we did not re-write.
     """
     d = Path(out_dir)
     f = d / rel
-    line = f"{sha256_file(f)}  {rel}\n"
+    digest = sha256_file(f)
     sums = d / "SHA256SUMS"
     existing = sums.read_text().splitlines() if sums.is_file() else []
-    if not any(l.strip().endswith(rel) for l in existing):
-        try:
-            sums.write_text("".join(l + "\n" for l in existing) + line)
-        except OSError as e:
-            # R3-2: a read-only or otherwise unwritable SHA256SUMS must fail with a
-            # clean, named error (and a distinct exit code), not a raw PermissionError
-            # traceback at the end of a multi-hour run.
-            raise BenchFailure(
-                f"cannot update {sums}: {e.strerror or e} — the bundle's SHA256SUMS must list "
-                f"{rel} to stay re-ingestable; make the file writable and re-run", 5) from e
+
+    def parsed(line: str) -> tuple[str | None, str | None]:
+        m = re.match(r"([0-9a-f]{64})\s+\*?(.+)$", line.strip())
+        return (m.group(1), m.group(2).strip()) if m else (None, None)
+
+    # Already lists this path with this digest: nothing to do (the idempotent case).
+    if any(p == (digest, rel) for p in map(parsed, existing)):
+        return
+    # Drop the line naming this same path — a re-measured file leaves a STALE digest
+    # behind, and ingest() would then refuse the whole bundle — and re-list it with the
+    # current digest. Matched on the parsed path exactly, so a sibling whose name merely
+    # ends with rel, or the same basename in another subdirectory, is never touched.
+    kept = [l for l in existing if parsed(l)[1] != rel]
+    try:
+        sums.write_text("".join(l + "\n" for l in kept) + f"{digest}  {rel}\n")
+    except OSError as e:
+        # R3-2: a read-only or otherwise unwritable SHA256SUMS must fail with a
+        # clean, named error (and a distinct exit code), not a raw PermissionError
+        # traceback at the end of a multi-hour run.
+        raise BenchFailure(
+            f"cannot update {sums}: {e.strerror or e} — the bundle's SHA256SUMS must list "
+            f"{rel} to stay re-ingestable; make the file writable and re-run", 5) from e
 
 
 def _safe_rel(f: Path, d: Path) -> str:
@@ -1094,6 +1115,31 @@ def measure_extended_needles(base_url: str, model: str, context_limit: int | Non
         summary, _raw = _needles.run_needles(
             base_url, model, os.getenv("OPENAI_API_KEY", ""),
             context_limit, effort, ext_settings)
+        # Their run_needles counts a request that RAISED as a failed retrieval: passed=0,
+        # total=6, prompt_tokens=None. A depth where every request errored therefore looks
+        # exactly like a model that read 524K tokens and answered nothing — a fabricated
+        # quality number, and it poisons needle_pass_at_headline. Use their per-case error
+        # records (raw["cases"]) to tell "the model failed retrieval" from "no request ever
+        # reached the model", and record the latter as a measurement error. A depth whose
+        # cases all returned content but no usage still counts as measured, so a server
+        # that omits `usage` is not silently disqualified. (Their files are never edited;
+        # this is our labelled extension lane.)
+        cases_by_depth: dict[str, list[dict[str, Any]]] = {}
+        for c in (_raw or {}).get("cases") or []:
+            cases_by_depth.setdefault(str(c.get("depth")), []).append(c)
+        depths = summary.get("depths") or {}
+        for dkey, row in list(depths.items()):
+            if not isinstance(row, dict) or "skip" in row:
+                continue
+            cs = cases_by_depth.get(dkey) or []
+            if cs and all(c.get("error") for c in cs):
+                why = str(next((c.get("error") for c in cs if c.get("error")), ""))[:160]
+                depths[dkey] = {"skip": f"measurement error: all {len(cs)} requests at depth "
+                                        f"{dkey} failed — {why} (not a retrieval failure; check the "
+                                        "real prompt size against the served context before re-running)"}
+                write(f"extended_needles/{dkey}: reclassified 0/{row.get('total')} as measurement "
+                      f"error — every request failed: {why[:80]}")
+        summary = recompute_needles_headline({**summary, "depths": depths})
         write(f"extended_needles: measured {summary.get('passed')}/{summary.get('total')}")
         return summary
     except (RuntimeError, ValueError, KeyError, OSError) as exc:

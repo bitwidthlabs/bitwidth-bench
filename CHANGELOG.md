@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.1 - 2026-12-11
+
+Two measurement-honesty fixes found while resuming the RTX 5090 long-context rows
+(card `t_92f4c19f`). Both could put a fabricated quality number on a leaderboard row.
+
+- **A re-measured extension file no longer strands its bundle.** `append_to_sums`
+  matched an existing `SHA256SUMS` line by *path*, so re-running only the extension
+  lanes beside an existing bundle left the **stale** digest in place and `ingest()`
+  then correctly refused the whole bundle (`sha256 … is not listed in SHA256SUMS`).
+  The fail-closed rule and the idempotence rule fought each other and the operator
+  lost a genuine row. It now re-lists the path with the current digest, exactly once,
+  matched on the parsed path (a sibling whose name merely ends with `rel`, or the same
+  basename in a subdirectory, is untouched). This is scoped to the Bitwidth-owned file:
+  a tampered `result.json` still fails `verify_sums`.
+- **An all-error needles depth is a measurement error, not `0/N`.** Their
+  `run_needles` counts a request that *raised* as a failed retrieval, so a depth where
+  every request was rejected reported "measured 0/6" — indistinguishable from a model
+  that read the context and answered nothing. On the 5090 that fabricated
+  `needle_pass_at_headline: 0.0` at 512K. `measure_extended_needles` now reads their
+  per-case error records and records such a depth as unsupported with the server's
+  reason. A depth whose cases all returned content but no `usage` still counts as
+  measured, so a server that omits `usage` is not silently disqualified.
+
 ## 1.1.0 - 2026-12-07
 
 Long context is the default headline (Wes, 7 Dec 2026). Every report, row and

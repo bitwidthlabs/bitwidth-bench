@@ -471,6 +471,84 @@ def test_extended_needles_measured_and_recorded_unsupported_above_limit():
     assert "skip" in depths["1048576"] and "context limit" in depths["1048576"]["skip"]
 
 
+def test_extended_needles_all_error_depth_is_not_reported_as_0_over_n():
+    """Regression (t_92f4c19f, 5090 F7 row, 2026-12-11): a depth whose requests ALL
+    failed must be a measurement error, never a 0/6 quality score.
+
+    Their run_needles counts a raised request as a failed retrieval, so on the 5090 the
+    512K extension depth came back "measured 0/6, prompt_tokens_median null" in ~11 s.
+    The real cause was that a nominal-524288-token table is ~579k tokens once the query
+    is appended — 50k over the 528,896 served context — so every request was rejected
+    before it reached the model. The row then published needle_pass_at_headline 0.0 for
+    512K, which reads as "the model cannot retrieve at 512K" and is not what happened.
+
+    The signal is their per-case error records: if every case at a depth carries an
+    error, no answer was ever produced, so the depth is unsupported-with-reason.
+    """
+    import sys
+    fake_cases = [
+        # 262144: genuinely answered, all wrong -> a real 0/6 measurement
+        {"depth": 262144, "error": None, "prompt_tokens": 289065, "content": ""},
+        {"depth": 262144, "error": None, "prompt_tokens": 289065, "content": ""},
+        # 524288: every request rejected by the server -> not a measurement at all
+        {"depth": 524288, "error": "HTTP Error 400: request (578992 tokens) exceeds the "
+                                   "available context size (528896 tokens)"},
+        {"depth": 524288, "error": "HTTP Error 400: request (578992 tokens) exceeds the "
+                                   "available context size (528896 tokens)"},
+    ]
+    fake_summary = {"passed": 0, "total": 4, "pass_rate": 0.0, "wall_s": 12.0,
+                    "depths": {"262144": {"passed": 0, "total": 2, "prompt_tokens_median": 289065,
+                                          "wall_s": 1.4},
+                               "524288": {"passed": 0, "total": 2, "prompt_tokens_median": None,
+                                          "wall_s": 0.2}}}
+    mod = sys.modules.get("needles")
+    if mod is None:  # import the same way measure_extended_needles does
+        sys.path.insert(0, str(spark.VENDOR_DIR))
+        sys.path.insert(0, str(spark.VENDOR_DIR / "upstream" / "rigmark"))
+        import needles as mod  # type: ignore[import-untyped]
+    saved = mod.run_needles
+    try:
+        mod.run_needles = lambda *a, **k: (fake_summary, {"summary": fake_summary,
+                                                          "cases": fake_cases})
+        out = spark.measure_extended_needles("http://example.invalid/v1", "m", 528896)
+    finally:
+        mod.run_needles = saved
+    d = out["depths"]
+    # the genuine 0/6 survives as a measurement — this is the whole point of the check
+    assert "skip" not in d["262144"]
+    assert d["262144"]["passed"] == 0 and d["262144"]["total"] == 2
+    # the all-error depth is reclassified with the server's reason, not left as 0/6
+    assert "skip" in d["524288"] and "measurement error" in d["524288"]["skip"]
+    assert "exceeds the available context size" in d["524288"]["skip"]
+    # and the headline counts only what was actually measured (N-B rule)
+    assert out["passed"] == 0 and out["total"] == 2
+
+
+def test_extended_needles_usage_less_server_is_not_disqualified():
+    """A server that returns content but no `usage` has prompt_tokens_median null; that
+    is still a measurement, and must not be reclassified as an error."""
+    import sys
+    summary = {"passed": 3, "total": 6, "pass_rate": 0.5, "wall_s": 9.0,
+               "depths": {str(x): {"passed": 3, "total": 6, "prompt_tokens_median": None,
+                                   "wall_s": 9.0} for x in (262144, 524288)}}
+    cases = [{"depth": x, "error": None, "prompt_tokens": None, "content": "12345678"}
+             for x in (262144, 524288) for _ in range(3)]
+    mod = sys.modules.get("needles")
+    if mod is None:
+        sys.path.insert(0, str(spark.VENDOR_DIR))
+        sys.path.insert(0, str(spark.VENDOR_DIR / "upstream" / "rigmark"))
+        import needles as mod  # type: ignore[import-untyped]
+    saved = mod.run_needles
+    try:
+        mod.run_needles = lambda *a, **k: (summary, {"summary": summary, "cases": cases})
+        out = spark.measure_extended_needles("http://example.invalid/v1", "m", 1_048_576)
+    finally:
+        mod.run_needles = saved
+    for x in ("262144", "524288"):
+        assert "skip" not in out["depths"][x], f"{x} wrongly reclassified: {out['depths'][x]}"
+    assert out["passed"] == 6 and out["total"] == 12
+
+
 def test_extended_depths_flag_derived_from_measured_rows_not_plan(tmp_path):
     # a bundle that only ran their protocol depths must NOT carry the flag
     doc = base_doc()
@@ -759,6 +837,86 @@ def test_append_to_sums_unwritable_is_clean_benchfailure(tmp_path):
         assert "SHA256SUMS" in str(e.value)
     finally:
         (d / "SHA256SUMS").chmod(0o644)
+
+
+def test_append_to_sums_remeasure_replaces_stale_digest(tmp_path):
+    """R3-3 (5090 F7 row): re-measuring the extension file must not strand the bundle.
+
+    The operator re-runs only the extension lanes beside an existing bundle, so the
+    Bitwidth file changes AFTER its sums line was written. Matching the existing line
+    by path alone kept the OLD digest, and ingest()'s fail-closed check then refused
+    the whole bundle ("sha256 … is not listed in SHA256SUMS") — the row was lost even
+    though every number on disk was genuine. append_to_sums must re-list the path with
+    the CURRENT digest, exactly once, and the bundle must re-ingest.
+    """
+    d = make_run_dir(tmp_path)
+    ext = {"prefill": _fake_ext_pre(), "needles": _fake_ext_nd()}
+    f = d / "bitwidth-extended-depths.json"
+    f.write_text(json.dumps(ext, indent=2) + "\n")
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")
+    row_a = spark.ingest(d, served_context=1_048_576, extended_json=f)
+    assert row_a["raw"]["sha256sums"]["verified"] is True
+
+    # re-measure: same path, different content (the 512K needles actually ran this time)
+    ext2 = {"prefill": _fake_ext_pre(),
+            "needles": {**_fake_ext_nd(),
+                        "depths": {**_fake_ext_nd()["depths"],
+                                   "524288": {"passed": 5, "total": 6, "wall_s": 118.4,
+                                              "prompt_tokens_median": 545102}}}}
+    f.write_text(json.dumps(ext2, indent=2) + "\n")
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")
+
+    lines = [l for l in (d / "SHA256SUMS").read_text().splitlines()
+             if l.strip().endswith("bitwidth-extended-depths.json")]
+    assert len(lines) == 1, f"extension path listed {len(lines)} times: {lines}"
+    assert lines[0].startswith(hashlib.sha256(f.read_bytes()).hexdigest())
+    # the rest of the bundle's proof is intact and the whole bundle verifies
+    assert spark.verify_sums(d)["verified"] is True
+    row_b = spark.ingest(d, served_context=1_048_576, extended_json=f)
+    assert row_b["raw"]["extended_depths_sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    assert row_b["raw"]["sha256sums"]["verified"] is True
+    # the re-measured row is the one that lands, and it is a different row
+    assert row_b["measurements"]["needles"]["depths"]["524288"]["status"] == "measured"
+    assert row_b["measurements"]["needles"]["depths"]["524288"]["passed"] == 5
+    assert row_a["row_id"] != row_b["row_id"]
+
+
+def test_append_to_sums_idempotent_and_leaves_other_lines_alone(tmp_path):
+    """R3-3: re-listing is scoped to the exact path — no duplicates, no collateral."""
+    d = tmp_path / "run"
+    d.mkdir(parents=True, exist_ok=True)
+    # a sibling whose name merely ENDS WITH rel, and the same basename in a subdir,
+    # must survive untouched — created BEFORE make_run_dir so they are in the sums
+    (d / "x-bitwidth-extended-depths.json").write_text('{"keep": 1}\n')
+    (d / "sub").mkdir()
+    (d / "sub" / "bitwidth-extended-depths.json").write_text('{"keep": 2}\n')
+    d = make_run_dir(tmp_path)
+    f = d / "bitwidth-extended-depths.json"
+    f.write_text("{}\n")
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")
+    before = (d / "SHA256SUMS").read_text()
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")   # idempotent: no rewrite
+    assert (d / "SHA256SUMS").read_text() == before
+    assert len([l for l in before.splitlines()
+                if l.strip().endswith("  bitwidth-extended-depths.json")]) == 1
+    assert "  x-bitwidth-extended-depths.json" in before
+    assert "  sub/bitwidth-extended-depths.json" in before
+    assert spark.verify_sums(d)["verified"] is True
+
+
+def test_append_to_sums_does_not_launder_a_tampered_harness_file(tmp_path):
+    """R3-3 guard: only the Bitwidth-owned path is ever re-listed.
+
+    Fixing the stale-digest case must not become a way to make a tampered bundle
+    verify: their result.json is still refused when it does not match the sums.
+    """
+    d = make_run_dir(tmp_path)
+    (d / "bitwidth-extended-depths.json").write_text("{}\n")
+    spark.append_to_sums(d, "bitwidth-extended-depths.json")
+    (d / "result.json").write_text(json.dumps({**base_doc(), "model": "not-what-ran"},
+                                             indent=2) + "\n")
+    assert spark.verify_sums(d)["verified"] is False
+    assert "result.json: sha256 mismatch" in str(spark.verify_sums(d)["bad"])
 
 
 def test_cli_main_catches_oserror_with_distinct_exit(tmp_path, capsys, monkeypatch):
