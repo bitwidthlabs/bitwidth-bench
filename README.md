@@ -92,6 +92,7 @@ bitwidth-bench lb-validate runs/qwen-256k.row.json
 | `ornith-1.5-35b-a3b-q4_k_m` | `Ornith-1.5-35B-Q4_K_M.gguf` (21.71 GB, MIT) | `42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f` |
 | `gemma-4-12b-it-q8_0` | `gemma-4-12B-it-Q8_0.gguf` (12.67 GB, Apache-2.0) | `2faa985631539ea4007adfdfd73565bf99ee3c31b22f7b9fa9508ca1db993603` |
 | `gemma-4-26b-a4b-it-qat-q4_0` | `gemma-4-26B-A4B-it-QAT-Q4_0.gguf` (14.44 GB, Apache-2.0) | `a586dac572e606b1f2ad0011f7465aa1dffdb0f6516c5b5809fab35857865389` |
+| `minicpm-o-5_5-q4_k_m` | `MiniCPM-o-5_5-Q4_K_M.gguf` (21.17 GB, apache-2.0) | `20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b` |
 
 Run one model at a time with `--model <id>`. The two Qwen models together take roughly
 10 to 20 minutes on an RTX 3090 once the files are on disk (estimate, not measured); the
