@@ -65,7 +65,7 @@ bitwidth-bench lb-validate runs/qwen-256k.row.json
 
 - Checks that `llama-bench` (llama.cpp, pin: `v1.0.0`, commit `b1b770d9`) is installed.
   Other builds work, and their results go on a separate "other build" row.
-- Downloads the pinned GGUFs (fifteen in v0) from Hugging Face (commit-pinned URLs) or uses
+- Downloads the pinned GGUFs (sixteen in v0) from Hugging Face (commit-pinned URLs) or uses
   your copies, and **refuses any file whose size or SHA-256 does not match the suite**.
 - Runs the two official commands per model (pp512, pp4096, tg128, tg128 at depth 8192;
   3 repetitions, flash attention on, full offload, single GPU).

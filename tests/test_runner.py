@@ -18,7 +18,7 @@ RAW = [str(FIX / "llama-bench-pp.json"), str(FIX / "llama-bench-tg.json")]
 
 # Benchmark Lab's suite-v0.json, pinned by sha256. The API repo pins the same
 # hash in its CI test, so either copy drifting fails CI. No env needed.
-SUITE_V0_SHA256 = "de41c6d830e5c164f2628850a00ac041950050457f1930ed29d20af081249a4b"
+SUITE_V0_SHA256 = "cccc8f3990d0cc91b0bc481cc01d3c05a7800ea0bdf8bb9a93652cb87abf8576"
 
 
 class SuiteTests(unittest.TestCase):
@@ -47,7 +47,8 @@ class SuiteTests(unittest.TestCase):
             "qwen3.6-35b-a3b-ud-q4_k_m", "gemma-4-31b-it-q4_k_m",
             "llama-3.1-8b-instruct-q4_k_m", "gemma-4-12b-it-q4_k_m",
             "qwen3.6-35b-a3b-q4_k_m", "qwen3.8-27b-q4_k_m", "qwen3.8-27b-iq4_nl",
-            "ornith-1.5-35b-a3b-q4_k_m", "gemma-4-12b-it-q8_0", "gemma-4-26b-a4b-it-qat-q4_0"])
+            "ornith-1.5-35b-a3b-q4_k_m", "gemma-4-12b-it-q8_0", "gemma-4-26b-a4b-it-qat-q4_0",
+            "minicpm-o-5_5-q4_k_m"])
         batch1 = {
             "gpt-oss-20b-mxfp4": ("ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", "gpt-oss-20b-MXFP4.gguf",
                                   12109566624, "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901", "MXFP4"),
